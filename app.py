@@ -1,953 +1,1493 @@
-# -*- coding: utf-8 -*-
-"""Prism backend: защищённый сервер мессенджера."""
-import os, json, base64, threading, time, hashlib, sqlite3
-from datetime import timedelta
-from flask import Flask, request, jsonify, g
+"""PRISM backend - hardened edition.
+
+Слои защиты:
+  1) щит запросов: банлист, режим изоляции, rate limit, заголовки
+  2) аутентификация: токены (в базе только SHA-256 хэши), idle-таймер, капсуляция сессий
+  3) валидация: whitelist типов, регэкспы, карантин инъекций
+  4) шифрование: Fernet для содержимого сообщений, имён вложений, вопросов опросов
+  5) аудит: security_log, threats, журнал на клиенте
+SQL: только параметризованные запросы, ESCAPE в LIKE, без конкатенации строк.
+"""
+import base64, hashlib, json, os, re, secrets, threading, time, traceback
+from datetime import datetime, timedelta
+from functools import wraps
+
+from flask import Flask, request, jsonify, g, send_from_directory, abort
 from flask_cors import CORS
+import sqlite3
 import bcrypt
-from cryptography.fernet import Fernet
-from database import get_conn, migrate
+from cryptography.fernet import Fernet, InvalidToken
 
-KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "secret.key")
-if not os.path.exists(KEY_PATH):
-    open(KEY_PATH, "wb").write(Fernet.generate_key())
-f = Fernet(open(KEY_PATH, "rb").read())
+from database import DB_PATH, init_db, log_event, log_threat
 
-ALLOWED_ORIGINS = ["http://127.0.0.1:5500", "http://localhost:5500"]
-EMOJI_WHITELIST = ["👍", "❤️", "🔥", "😂", "😮", "😢"]
-GROUP_LIMIT = 50
-LOCK_SECONDS = 300
-MAX_ATTEMPTS = 5
-SESSION_DAYS = 7
+BASE = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR = os.path.join(BASE, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": ALLOWED_ORIGINS}}, supports_credentials=True)
+app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
+CORS(app, resources={r"/*": {"origins": ["http://127.0.0.1:5500", "http://localhost:5500"],
+     "allow_headers": ["Authorization", "Content-Type"]}})
 
-# ---------- заголовки безопасности ----------
+# ---------- шифрование на диске (ключ = SHA-256 от secret.key) ----------
+SECRET_FILE = os.path.join(BASE, "secret.key")
+if not os.path.exists(SECRET_FILE):
+    with open(SECRET_FILE, "wb") as f:
+        f.write(secrets.token_bytes(32))
+KEY = base64.urlsafe_b64encode(hashlib.sha256(open(SECRET_FILE, "rb").read()).digest())
+fernet = Fernet(KEY)
+
+
+def enc(text):
+    return fernet.encrypt(text.encode("utf-8")).decode("ascii")
+
+
+def dec(stored):
+    if not stored:
+        return ""
+    if not stored.startswith("gAAAA"):
+        return stored  # наследие старых версий - открытый текст
+    try:
+        return fernet.decrypt(stored.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return "[повреждено]"
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def plus(**kw):
+    return (datetime.now() + timedelta(**kw)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class ApiError(Exception):
+    def __init__(self, msg, status=400):
+        super().__init__(msg)
+        self.msg = msg
+        self.status = status
+
+
+def bad(msg):
+    raise ApiError(msg, 400)
+
+
+# ---------- режим изоляции (капсуляция) ----------
+LOCKDOWN = {"active": False, "reason": "", "started": "", "expires": ""}
+LOCK_MINUTES = 5
+
+
+def get_conn():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+def load_lockdown():
+    global LOCKDOWN
+    c = get_conn()
+    row = c.execute("SELECT value FROM meta WHERE key='lockdown'").fetchone()
+    c.close()
+    if row:
+        try:
+            st = json.loads(row[0])
+            if st.get("expires", "") > now():
+                LOCKDOWN = st
+        except Exception:
+            pass
+
+
+def save_lockdown():
+    c = get_conn()
+    c.execute("INSERT INTO meta(key,value) VALUES('lockdown',?) "
+              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+              (json.dumps(LOCKDOWN),))
+    c.commit(); c.close()
+
+
+def engage_lockdown(reason, minutes=LOCK_MINUTES, ban_ip=None):
+    global LOCKDOWN
+    LOCKDOWN = {"active": True, "reason": reason,
+                "started": now(), "expires": plus(minutes=minutes)}
+    save_lockdown()
+    c = get_conn()
+    c.execute("DELETE FROM sessions")  # капсуляция: все сессии стёрты
+    if ban_ip:
+        c.execute("INSERT INTO bans(ip,until,reason) VALUES(?,?,?) "
+                  "ON CONFLICT(ip) DO UPDATE SET until=excluded.until, reason=excluded.reason",
+                  (ban_ip, plus(minutes=minutes), reason))
+    c.commit(); c.close()
+    log_event(None, "ISOLATION MODE ENGAGED", "critical", ban_ip or "", reason)
+    log_threat(ban_ip or "", "lockdown", reason)
+
+
+def lift_lockdown():
+    global LOCKDOWN
+    LOCKDOWN = {"active": False, "reason": "", "started": "", "expires": ""}
+    save_lockdown()
+    log_event(None, "isolation lifted", "warn")
+
+
+# ---------- счётчики аномалий и rate limit ----------
+_anom, _rl = {}, {}
+_lock = threading.Lock()
+
+
+def bump(kind, key, limit, window_min):
+    with _lock:
+        d = _anom.setdefault(kind, {})
+        t = time.time()
+        lst = [x for x in d.get(key, []) if t - x < window_min * 60]
+        lst.append(t)
+        d[key] = lst
+        if len(lst) >= limit:
+            d[key] = []
+            return True
+        return False
+
+
+def rl(bucket, limit, per_min, ip):
+    with _lock:
+        k = bucket + "|" + ip
+        t = time.time()
+        lst = [x for x in _rl.get(k, []) if t - x < per_min * 60]
+        if len(lst) >= limit:
+            _rl[k] = lst
+            return False
+        lst.append(t)
+        _rl[k] = lst
+        return True
+
+
+def rl_err():
+    log_event(None, "rate limit hit", "warn", g.get("ip", ""), request.path)
+    return jsonify(ok=False, error="Слишком много запросов, притормози"), 429
+
+
+# ---------- валидация и карантин инъекций ----------
+NICK_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+PASS_RE = re.compile(r"^(?=.*[A-Za-zА-Яа-я])(?=.*\d).{8,}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9_\-]+\.(png|jpe?g|gif|webp)$")
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+EMOJI_OK = {"👍", "❤️", "😂", "😮", "😢", "🔥"}
+CT_OK = {"text", "image", "poll", "checklist"}
+INJ_RE = re.compile(
+    r"(union\s+select|;\s*drop\s+table|;\s*--|/\*|\*/|<script|javascript:|"
+    r"onerror\s*=|\.\./|sleep\s*\(|benchmark\s*\(|xp_cmdshell)", re.I)
+
+
+def clean(s, maxlen=4000):
+    if s is None:
+        return ""
+    if not isinstance(s, str):
+        raise ApiError("Некорректный тип данных", 400)
+    if INJ_RE.search(s):
+        note_injection()
+    s = "".join(ch for ch in s if ch == "\n" or ord(ch) >= 32)
+    if len(s) > maxlen:
+        raise ApiError("Слишком длинное значение", 400)
+    return s.strip()
+
+
+def note_injection():
+    ip = g.get("ip", "?")
+    log_threat(ip, "injection-attempt", "паттерн во входных данных: " + request.path)
+    log_event(None, "injection attempt blocked", "warn", ip, request.path)
+    if bump("inj", ip, 5, 10):
+        engage_lockdown("множественные попытки инъекций с " + ip, ban_ip=ip)
+        raise ApiError("Сервер переведён в режим изоляции", 503)
+
+
+# ---------- щит запросов ----------
+OPEN_PATHS = {"/ping", "/lockdown/status", "/lockdown/unlock", "/register", "/login", "/recover"}
+
+
+@app.before_request
+def shield():
+    g.ip = request.remote_addr or "?"
+    c = get_conn()
+    b = c.execute("SELECT until, reason FROM bans WHERE ip=?", (g.ip,)).fetchone()
+    c.close()
+    if b and b[0] > now():
+        return jsonify(ok=False, error="Доступ заблокирован до " + b[0] + ". Причина: " + b[1]), 403
+    if LOCKDOWN["active"] and LOCKDOWN["expires"] <= now():
+        lift_lockdown()
+    if LOCKDOWN["active"] and request.path not in OPEN_PATHS:
+        return jsonify(ok=False, lockdown=True,
+                       error="РЕЖИМ ИЗОЛЯЦИИ: сервер закрыт", reason=LOCKDOWN["reason"],
+                       until=LOCKDOWN["expires"]), 503
+
+
 @app.after_request
-def sec_headers(resp):
+def armor(resp):
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' data:; "
+                                               "style-src 'self' 'unsafe-inline'; script-src 'self'")
+    resp.headers["X-PRISM-Security"] = "hardened"
     return resp
 
-# ---------- rate limit ----------
-_rl_lock = threading.Lock()
-_rl = {}
-def limited(bucket, limit, window):
-    def wrap(fn):
-        def inner(*a, **kw):
-            ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?")
-            key = (bucket, ip)
-            now = time.time()
-            with _rl_lock:
-                hits = [t for t in _rl.get(key, []) if now - t < window]
-                if len(hits) >= limit:
-                    return jsonify(ok=False, error="Слишком много запросов. Подожди немного."), 429
-                hits.append(now)
-                _rl[key] = hits
-            return fn(*a, **kw)
-        inner.__name__ = fn.__name__
-        return inner
-    return wrap
 
-# ---------- авторизация ----------
-def auth():
-    h = request.headers.get("Authorization", "")
-    if not h.startswith("Bearer "):
-        return None
-    th = hashlib.sha256(h[7:].encode()).hexdigest()
-    conn = get_conn()
-    s = conn.execute("SELECT * FROM sessions WHERE token_hash=?", (th,)).fetchone()
-    if not s or s["expires_at"] and s["expires_at"] < time.time():
-        conn.close(); return None
-    conn.execute("UPDATE sessions SET last_seen=datetime('now','localtime') WHERE id=?", (s["id"],))
-    conn.commit()
-    u = conn.execute("SELECT * FROM users WHERE id=?", (s["user_id"],)).fetchone()
-    conn.close()
-    return u
+@app.errorhandler(ApiError)
+def api_err(e):
+    return jsonify(ok=False, error=e.msg), e.status
 
-def need_auth():
-    u = auth()
-    if not u:
-        return None, (jsonify(ok=False, error="Требуется вход"), 401)
-    return u, None
 
-def slog(uid, event):
-    conn = get_conn()
-    conn.execute("INSERT INTO security_log(user_id,event,ip) VALUES(?,?,?)",
-                 (uid, event, request.headers.get("X-Forwarded-For", request.remote_addr or "?")))
-    conn.commit(); conn.close()
+@app.errorhandler(404)
+def nf(e):
+    return jsonify(ok=False, error="Маршрут не найден"), 404
 
-def enc(s): return f.encrypt(s.encode()).decode()
-def dec(s):
-    try: return f.decrypt(s.encode()).decode()
-    except Exception: return "🔒"
 
-def urow(u):
-    if not u: return None
-    return {"id": u["id"], "nick": u["nick"], "group_add_mode": u["group_add_mode"],
-            "has_recovery": bool(u["recovery_code_hash"]), "created_at": u["created_at"]}
+@app.errorhandler(413)
+def too_big(e):
+    return jsonify(ok=False, error="Слишком большой запрос"), 413
 
-def token_auth():
-    u = auth()
-    if not u: return None
-    return u
 
-# ---------- AUTH ----------
-@app.route("/register", methods=["POST"])
-@limited("register", 5, 300)
-def register():
-    d = request.get_json(force=True, silent=True) or {}
-    nick = (d.get("nick") or "").strip()
-    pw = d.get("password") or ""
-    if not (3 <= len(nick) <= 20):
-        return jsonify(ok=False, error="Ник: от 3 до 20 символов"), 400
-    if len(pw) < 8 or not any(c.isdigit() for c in pw) or not any(c.isalpha() for c in pw):
-        return jsonify(ok=False, error="Пароль: минимум 8 символов, буквы и цифры"), 400
-    conn = get_conn()
-    if conn.execute("SELECT id FROM users WHERE nick=?", (nick,)).fetchone():
-        conn.close(); return jsonify(ok=False, error="Ник занят"), 400
-    h = bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
-    cur = conn.execute("INSERT INTO users(nick,password_hash) VALUES(?,?)", (nick, h))
-    uid = cur.lastrowid
-    conn.commit(); conn.close()
-    slog(uid, "register")
-    return jsonify(ok=True)
-
-@app.route("/login", methods=["POST"])
-@limited("login", 10, 60)
-def login():
-    d = request.get_json(force=True, silent=True) or {}
-    nick = (d.get("nick") or "").strip()
-    pw = d.get("password") or ""
-    conn = get_conn()
-    u = conn.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
-    if not u:
-        conn.close(); return jsonify(ok=False, error="Неверный ник или пароль"), 401
-    if u["locked_until"] and u["locked_until"] > time.time():
-        conn.close()
-        return jsonify(ok=False, error="Аккаунт временно заблокирован. Попробуй позже", locked=True), 423
-    if not bcrypt.checkpw(pw.encode(), u["password_hash"].encode()):
-        n = (u["failed_attempts"] or 0) + 1
-        locked = n >= MAX_ATTEMPTS
-        conn.execute("UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
-                     (0 if locked else n, time.time() + LOCK_SECONDS if locked else u["locked_until"], u["id"]))
-        conn.commit(); conn.close()
-        slog(u["id"], "login_failed")
-        if locked: slog(u["id"], "account_locked")
-        err = "Аккаунт временно заблокирован" if locked else "Неверный ник или пароль"
-        return jsonify(ok=False, error=err, locked=locked,
-                       has_recovery=bool(u["recovery_code_hash"])), 401
-    conn.execute("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?", (u["id"],))
-    raw = os.urandom(32).hex()
-    th = hashlib.sha256(raw.encode()).hexdigest()
-    dev = (request.headers.get("User-Agent") or "?")[:60]
-    conn.execute("INSERT INTO sessions(user_id,token_hash,device,expires_at) VALUES(?,?,?,?)",
-                 (u["id"], th, dev, time.time() + SESSION_DAYS * 86400))
-    conn.commit(); conn.close()
-    slog(u["id"], "login")
-    return jsonify(ok=True, token=raw, user=urow(u))
-
-@app.route("/recover", methods=["POST"])
-@limited("recover", 5, 300)
-def recover():
-    d = request.get_json(force=True, silent=True) or {}
-    nick = (d.get("nick") or "").strip()
-    code = d.get("code") or ""
-    conn = get_conn()
-    u = conn.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
-    if not u or not u["recovery_code_hash"] or not bcrypt.checkpw(code.encode(), u["recovery_code_hash"].encode()):
-        conn.close(); return jsonify(ok=False, error="Не совпало: ник или код"), 401
-    raw = os.urandom(32).hex()
-    th = hashlib.sha256(raw.encode()).hexdigest()
-    dev = (request.headers.get("User-Agent") or "?")[:60]
-    conn.execute("INSERT INTO sessions(user_id,token_hash,device,expires_at) VALUES(?,?,?,?)",
-                 (u["id"], th, dev, time.time() + SESSION_DAYS * 86400))
-    conn.execute("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?", (u["id"],))
-    conn.commit(); conn.close()
-    slog(u["id"], "login_recovery")
-    return jsonify(ok=True, token=raw, user=urow(u))
-
-@app.route("/me", methods=["GET"])
-def me():
-    u, err = need_auth()
-    if err: return err
-    return jsonify(ok=True, user=urow(u))
-
-@app.route("/logout", methods=["POST"])
-def logout():
-    u, err = need_auth()
-    if err: return err
-    h = request.headers.get("Authorization", "")
-    th = hashlib.sha256(h[7:].encode()).hexdigest()
-    conn = get_conn()
-    conn.execute("DELETE FROM sessions WHERE token_hash=?", (th,))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-# ---------- PROFILE / SECURITY ----------
-@app.route("/profile/password", methods=["POST"])
-def profile_password():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    conn = get_conn()
-    if not bcrypt.checkpw((d.get("current_password") or "").encode(), u["password_hash"].encode()):
-        conn.close(); return jsonify(ok=False, error="Текущий пароль неверный"), 400
-    new = d.get("new_password") or ""
-    if len(new) < 8 or not any(c.isdigit() for c in new) or not any(c.isalpha() for c in new):
-        conn.close(); return jsonify(ok=False, error="Новый пароль: минимум 8 символов, буквы и цифры"), 400
-    conn.execute("UPDATE users SET password_hash=? WHERE id=?",
-                 (bcrypt.hashpw(new.encode(), bcrypt.gensalt()).decode(), u["id"]))
-    conn.commit(); conn.close()
-    slog(u["id"], "password_changed")
-    return jsonify(ok=True)
-
-@app.route("/profile/recovery", methods=["POST"])
-def profile_recovery():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    code = (d.get("recovery_code") or "").strip()
-    if len(code) < 10:
-        return jsonify(ok=False, error="Секретный код: минимум 10 символов"), 400
-    conn = get_conn()
-    if not bcrypt.checkpw((d.get("current_password") or "").encode(), u["password_hash"].encode()):
-        conn.close(); return jsonify(ok=False, error="Текущий пароль неверный"), 400
-    conn.execute("UPDATE users SET recovery_code_hash=? WHERE id=?",
-                 (bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode(), u["id"]))
-    conn.commit(); conn.close()
-    slog(u["id"], "recovery_changed")
-    return jsonify(ok=True)
-
-@app.route("/profile/privacy", methods=["POST"])
-def profile_privacy():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    mode = d.get("group_add_mode")
-    if mode not in ("nobody", "friends"):
-        return jsonify(ok=False, error="Неизвестный режим"), 400
-    conn = get_conn()
-    conn.execute("UPDATE users SET group_add_mode=? WHERE id=?", (mode, u["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/security/sessions", methods=["GET"])
-def sec_sessions():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    h = request.headers.get("Authorization", "")
-    cur_th = hashlib.sha256(h[7:].encode()).hexdigest()
-    rows = conn.execute("SELECT id,device,created_at,last_seen FROM sessions WHERE user_id=? AND (expires_at IS NULL OR expires_at>?) ORDER BY id DESC",
-                        (u["id"], time.time())).fetchall()
-    out = [{"id": r["id"], "device": r["device"], "created_at": r["created_at"],
-            "last_seen": r["last_seen"], "current": r["token_hash"] == cur_th} for r in rows]
-    conn.close()
-    return jsonify(ok=True, sessions=out)
-
-@app.route("/security/sessions/<int:sid>/revoke", methods=["POST"])
-def sec_revoke(sid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    conn.execute("DELETE FROM sessions WHERE id=? AND user_id=?", (sid, u["id"]))
-    conn.commit(); conn.close()
-    slog(u["id"], "session_revoked")
-    return jsonify(ok=True)
-
-@app.route("/security/revoke-all", methods=["POST"])
-def sec_revoke_all():
-    u, err = need_auth()
-    if err: return err
-    h = request.headers.get("Authorization", "")
-    th = hashlib.sha256(h[7:].encode()).hexdigest()
-    conn = get_conn()
-    conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash!=?", (u["id"], th))
-    conn.commit(); conn.close()
-    slog(u["id"], "sessions_revoked_all")
-    return jsonify(ok=True)
-
-@app.route("/security/log", methods=["GET"])
-def sec_log():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    rows = conn.execute("SELECT event,ip,created_at FROM security_log WHERE user_id=? ORDER BY id DESC LIMIT 50",
-                        (u["id"],)).fetchall()
-    conn.close()
-    return jsonify(ok=True, log=[dict(r) for r in rows])
-
-# ---------- USERS / FRIENDS ----------
-@app.route("/users/search", methods=["GET"])
-@limited("search", 30, 60)
-def users_search():
-    u, err = need_auth()
-    if err: return err
-    q = (request.args.get("q") or "").strip().lower()
-    if len(q) < 1:
-        return jsonify(ok=True, users=[])
-    q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    conn = get_conn()
-    rows = conn.execute("SELECT id,nick FROM users WHERE lower(nick) LIKE ? ESCAPE '\\' AND id!=? LIMIT 10",
-                        (f"%{q}%", u["id"])).fetchall()
-    fr = {r["friend_id"] for r in conn.execute("SELECT friend_id FROM friends WHERE user_id=?", (u["id"],))}
-    out = [{"id": r["id"], "nick": r["nick"], "is_friend": r["id"] in fr} for r in rows]
-    conn.close()
-    return jsonify(ok=True, users=out)
-
-@app.route("/friends", methods=["GET"])
-def friends_list():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    rows = conn.execute("""SELECT users.id,users.nick FROM friends
-        JOIN users ON users.id=friends.friend_id WHERE friends.user_id=? ORDER BY users.nick""", (u["id"],)).fetchall()
-    conn.close()
-    return jsonify(ok=True, friends=[dict(r) for r in rows])
-
-@app.route("/friends/requests", methods=["GET"])
-def friend_requests():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    inc = conn.execute("""SELECT friend_requests.id AS rid, users.id, users.nick FROM friend_requests
-        JOIN users ON users.id=friend_requests.from_id WHERE to_id=? AND status='pending'""", (u["id"],)).fetchall()
-    outg = conn.execute("""SELECT friend_requests.id AS rid, users.id, users.nick FROM friend_requests
-        JOIN users ON users.id=friend_requests.to_id WHERE from_id=? AND status='pending'""", (u["id"],)).fetchall()
-    conn.close()
-    return jsonify(ok=True, incoming=[dict(r) for r in inc], outgoing=[dict(r) for r in outg])
-
-@app.route("/friends/requests", methods=["POST"])
-@limited("friendreq", 10, 60)
-def friend_request_send():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    nick = (d.get("nick") or "").strip()
-    conn = get_conn()
-    t = conn.execute("SELECT id FROM users WHERE nick=?", (nick,)).fetchone()
-    if not t or t["id"] == u["id"]:
-        conn.close(); return jsonify(ok=False, error="Пользователь не найден"), 404
-    if conn.execute("SELECT id FROM friends WHERE user_id=? AND friend_id=?", (u["id"], t["id"])).fetchone():
-        conn.close(); return jsonify(ok=False, error="Уже друзья"), 400
-    if conn.execute("SELECT id FROM friend_requests WHERE from_id=? AND to_id=? AND status='pending'", (u["id"], t["id"])).fetchone():
-        conn.close(); return jsonify(ok=False, error="Заявка уже отправлена"), 400
-    back = conn.execute("SELECT id FROM friend_requests WHERE from_id=? AND to_id=? AND status='pending'", (t["id"], u["id"])).fetchone()
-    if back:
-        conn.execute("UPDATE friend_requests SET status='accepted' WHERE id=?", (back["id"],))
-        conn.execute("INSERT INTO friends(user_id,friend_id) VALUES(?,?)", (u["id"], t["id"]))
-        conn.execute("INSERT INTO friends(user_id,friend_id) VALUES(?,?)", (t["id"], u["id"]))
-        conn.commit(); conn.close()
-        return jsonify(ok=True, accepted=True)
-    conn.execute("INSERT INTO friend_requests(from_id,to_id) VALUES(?,?)", (u["id"], t["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/friends/requests/<int:rid>/accept", methods=["POST"])
-def friend_accept(rid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    r = conn.execute("SELECT * FROM friend_requests WHERE id=? AND to_id=? AND status='pending'", (rid, u["id"])).fetchone()
-    if not r:
-        conn.close(); return jsonify(ok=False, error="Заявка не найдена"), 404
-    conn.execute("UPDATE friend_requests SET status='accepted' WHERE id=?", (rid,))
-    conn.execute("INSERT INTO friends(user_id,friend_id) VALUES(?,?)", (u["id"], r["from_id"]))
-    conn.execute("INSERT INTO friends(user_id,friend_id) VALUES(?,?)", (r["from_id"], u["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/friends/requests/<int:rid>/decline", methods=["POST"])
-def friend_decline(rid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    conn.execute("UPDATE friend_requests SET status='declined' WHERE id=? AND to_id=?", (rid, u["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/friends/<int:fid>", methods=["DELETE"])
-def friend_delete(fid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    conn.execute("DELETE FROM friends WHERE user_id=? AND friend_id=?", (u["id"], fid))
-    conn.execute("DELETE FROM friends WHERE user_id=? AND friend_id=?", (fid, u["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-# ---------- CHATS ----------
-def chat_of(a, b):
-    return (a, b) if a < b else (b, a)
-
-@app.route("/chats", methods=["GET"])
-def chats_list():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    rows = conn.execute("""SELECT chats.id, users.id AS uid, users.nick,
-        (SELECT MAX(id) FROM messages m WHERE m.chat_type='dm' AND m.chat_id=chats.id) AS last_id
-        FROM chats JOIN users ON (users.id=chats.user1_id OR users.id=chats.user2_id)
-        WHERE (chats.user1_id=? OR chats.user2_id=?) AND users.id!=?""", (u["id"], u["id"], u["id"])).fetchall()
-    out = []
-    for r in rows:
-        rd = conn.execute("SELECT last_read_id FROM chat_reads WHERE chat_id=? AND user_id=?", (r["id"], u["id"])).fetchone()
-        lr = rd["last_read_id"] if rd else 0
-        cnt = conn.execute("SELECT COUNT(*) c FROM messages WHERE chat_type='dm' AND chat_id=? AND id>? AND sender_id!=? AND deleted=0",
-                           (r["id"], lr, u["id"])).fetchone()["c"]
-        last = conn.execute("SELECT content,sender_id,created_at FROM messages WHERE id=?", (r["last_id"],)).fetchone() if r["last_id"] else None
-        out.append({"id": r["id"], "friend_id": r["uid"], "nick": r["nick"], "unread": cnt,
-                    "last": dec(last["content"]) if last and not last["deleted"] else ("" if last else ""),
-                    "last_time": last["created_at"] if last else "", "last_mine": bool(last and last["sender_id"] == u["id"])})
-    out.sort(key=lambda x: x["last_time"] or "", reverse=True)
-    conn.close()
-    return jsonify(ok=True, chats=out)
-
-@app.route("/chats", methods=["POST"])
-def chat_create():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    fid = d.get("friend_id")
-    conn = get_conn()
-    fr = conn.execute("SELECT id FROM friends WHERE user_id=? AND friend_id=?", (u["id"], fid)).fetchone()
-    if not fr:
-        conn.close(); return jsonify(ok=False, error="Можно открыть чат только с другом"), 400
-    a, b = chat_of(u["id"], fid)
-    row = conn.execute("SELECT id FROM chats WHERE (user1_id=? AND user2_id=?)", (a, b)).fetchone()
-    if row:
-        cid = row["id"]
-    else:
-        cid = conn.execute("INSERT INTO chats(user1_id,user2_id) VALUES(?,?)", (a, b)).lastrowid
-        conn.commit()
-    conn.close()
-    return jsonify(ok=True, chat_id=cid)
-
-@app.route("/chats/<int:cid>/messages", methods=["GET"])
-def chat_messages(cid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    c = conn.execute("SELECT * FROM chats WHERE id=?", (cid,)).fetchone()
-    if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-        conn.close(); return jsonify(ok=False, error="Это не твой чат"), 403
-    rows = conn.execute("SELECT * FROM messages WHERE chat_type='dm' AND chat_id=? ORDER BY id DESC LIMIT 100", (cid,)).fetchall()
-    hid = {r["message_id"] for r in conn.execute("SELECT message_id FROM message_hidden WHERE user_id=?", (u["id"],))}
-    mx = conn.execute("SELECT MAX(id) m FROM messages WHERE chat_type='dm' AND chat_id=?", (cid,)).fetchone()["m"]
-    conn.execute("INSERT INTO chat_reads(chat_id,user_id,last_read_id) VALUES(?,?,?) "
-                 "ON CONFLICT(chat_id,user_id) DO UPDATE SET last_read_id=excluded.last_read_id", (cid, u["id"], mx or 0))
-    conn.commit(); conn.close()
-    out = []
-    for r in reversed(rows):
-        if r["id"] in hid: continue
-        out.append(msgr(r, u["id"]))
-    return jsonify(ok=True, messages=out)
-
-def msgr(r, uid):
-    fwd = None
-    if r["forwarded_from_id"]:
-        conn = get_conn()
-        s = conn.execute("SELECT nick FROM users WHERE id=?", (r["forwarded_from_id"],)).fetchone()
-        conn.close()
-        fwd = s["nick"] if s else "?"
-    rxs = {}
-    for rx in get_conn().execute("SELECT emoji,COUNT(*) c,MAX(user_id=?) mine FROM reactions WHERE message_id=? GROUP BY emoji", (uid, r["id"])).fetchall():
-        rxs[rx["emoji"]] = {"count": rx["c"], "mine": bool(rx["mine"])}
-    return {"id": r["id"], "sender_id": r["sender_id"], "mine": r["sender_id"] == uid,
-            "content": "" if r["deleted"] else dec(r["content"] or ""), "deleted": bool(r["deleted"]),
-            "edited": bool(r["edited"]), "forwarded_from": fwd, "reactions": rxs,
-            "created_at": r["created_at"], "type": r["content_type"]}
-
-@app.route("/messages", methods=["POST"])
-@limited("send", 20, 10)
-def send_message():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    content = (d.get("content") or "").strip()
-    chat_type = d.get("chat_type", "dm")
-    cid = d.get("chat_id")
-    if not content:
-        return jsonify(ok=False, error="Пустое сообщение"), 400
-    if len(content) > 2000:
-        return jsonify(ok=False, error="Максимум 2000 символов"), 400
-    conn = get_conn()
-    if chat_type == "dm":
-        c = conn.execute("SELECT * FROM chats WHERE id=?", (cid,)).fetchone()
-        if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-            conn.close(); return jsonify(ok=False, error="Это не твой чат"), 403
-    else:
-        m = conn.execute("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (cid, u["id"])).fetchone()
-        if not m:
-            conn.close(); return jsonify(ok=False, error="Ты не в этой группе"), 403
-    cur = conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content) VALUES(?,?,?,?)",
-                       (chat_type, cid, u["id"], enc(content)))
-    mid = cur.lastrowid
-    if chat_type == "dm":
-        conn.execute("INSERT INTO chat_reads(chat_id,user_id,last_read_id) VALUES(?,?,?) "
-                     "ON CONFLICT(chat_id,user_id) DO UPDATE SET last_read_id=excluded.last_read_id", (cid, u["id"], mid))
-    else:
-        conn.execute("UPDATE group_members SET last_read_id=? WHERE group_id=? AND user_id=?", (mid, cid, u["id"]))
-    conn.commit()
-    row = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    conn.close()
-    return jsonify(ok=True, message=msgr(row, u["id"]))
-
-def can_touch(msg, u):
-    return msg["sender_id"] == u["id"]
-
-@app.route("/messages/<int:mid>/edit", methods=["POST"])
-def edit_message(mid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    conn = get_conn()
-    msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    if not msg or msg["deleted"] or msg["content_type"] == "system":
-        conn.close(); return jsonify(ok=False, error="Сообщение нельзя изменить"), 400
-    if msg["sender_id"] != u["id"]:
-        conn.close(); return jsonify(ok=False, error="Редактировать можно только свои сообщения"), 403
-    content = (d.get("content") or "").strip()
-    if not content:
-        conn.close(); return jsonify(ok=False, error="Пустое сообщение"), 400
-    conn.execute("UPDATE messages SET content=?, edited=1 WHERE id=?", (enc(content), mid))
-    conn.commit()
-    row = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    conn.close()
-    return jsonify(ok=True, message=msgr(row, u["id"]))
-
-@app.route("/messages/<int:mid>/delete", methods=["POST"])
-def delete_message(mid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    mode = d.get("mode", "me")
-    conn = get_conn()
-    msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    if not msg or msg["deleted"]:
-        conn.close(); return jsonify(ok=False, error="Сообщение не найдено"), 404
-    if msg["content_type"] == "system":
-        conn.close(); return jsonify(ok=False, error="Системные сообщения нельзя удалить"), 400
-    if msg["chat_type"] == "dm":
-        c = conn.execute("SELECT * FROM chats WHERE id=?", (msg["chat_id"],)).fetchone()
-        if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-            conn.close(); return jsonify(ok=False, error="Нет доступа"), 403
-    else:
-        gm = conn.execute("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (msg["chat_id"], u["id"])).fetchone()
-        if not gm:
-            conn.close(); return jsonify(ok=False, error="Нет доступа"), 403
-    if mode == "all":
-        if msg["sender_id"] != u["id"]:
-            conn.close(); return jsonify(ok=False, error="Удалить у всех может только автор"), 403
-        conn.execute("UPDATE messages SET deleted=1 WHERE id=?", (mid,))
-        conn.execute("DELETE FROM reactions WHERE message_id=?", (mid,))
-    else:
-        conn.execute("INSERT INTO message_hidden(message_id,user_id) VALUES(?,?)", (mid, u["id"]))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/messages/<int:mid>/react", methods=["POST"])
-@limited("react", 40, 60)
-def react(mid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    emoji = d.get("emoji")
-    if emoji not in EMOJI_WHITELIST:
-        return jsonify(ok=False, error="Такая реакция не поддерживается"), 400
-    conn = get_conn()
-    msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    if not msg:
-        conn.close(); return jsonify(ok=False, error="Сообщение не найдено"), 404
-    if msg["chat_type"] == "dm":
-        c = conn.execute("SELECT * FROM chats WHERE id=?", (msg["chat_id"],)).fetchone()
-        if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-            conn.close(); return jsonify(ok=False, error="Нет доступа"), 403
-    else:
-        if not conn.execute("SELECT id FROM group_members WHERE group_id=? AND user_id=?", (msg["chat_id"], u["id"])).fetchone():
-            conn.close(); return jsonify(ok=False, error="Нет доступа"), 403
-    ex = conn.execute("SELECT id FROM reactions WHERE message_id=? AND user_id=? AND emoji=?", (mid, u["id"], emoji)).fetchone()
-    if ex:
-        conn.execute("DELETE FROM reactions WHERE id=?", (ex["id"],))
-    else:
-        conn.execute("INSERT INTO reactions(message_id,user_id,emoji) VALUES(?,?,?)", (mid, u["id"], emoji))
-    conn.commit()
-    row = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-    conn.close()
-    return jsonify(ok=True, message=msgr(row, u["id"]))
-
-@app.route("/messages/forward", methods=["POST"])
-@limited("fwd", 20, 60)
-def forward():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    ids = d.get("message_ids") or []
-    target = d.get("target_chat_id")
-    ctype = d.get("target_type", "dm")
-    if not ids or len(ids) > 10:
-        return jsonify(ok=False, error="Выбери от 1 до 10 сообщений"), 400
-    conn = get_conn()
-    if ctype == "dm":
-        c = conn.execute("SELECT * FROM chats WHERE id=?", (target,)).fetchone()
-        if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-            conn.close(); return jsonify(ok=False, error="Нет прав для отправки в этот чат"), 403
-    else:
-        if not conn.execute("SELECT id FROM group_members WHERE group_id=? AND user_id=?", (target, u["id"])).fetchone():
-            conn.close(); return jsonify(ok=False, error="Нет прав для отправки в этот чат"), 403
-    out = []
-    for mid in ids:
-        msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        if not msg or msg["deleted"] or msg["content_type"] == "system":
-            conn.close(); return jsonify(ok=False, error="Нельзя пересылать системные сообщения"), 400
-        if msg["chat_type"] == "dm":
-            c = conn.execute("SELECT * FROM chats WHERE id=?", (msg["chat_id"],)).fetchone()
-            if not c or u["id"] not in (c["user1_id"], c["user2_id"]):
-                conn.close(); return jsonify(ok=False, error="Нет доступа к исходному сообщению"), 403
-        else:
-            if not conn.execute("SELECT id FROM group_members WHERE group_id=? AND user_id=?", (msg["chat_id"], u["id"])).fetchone():
-                conn.close(); return jsonify(ok=False, error="Нет доступа к исходному сообщению"), 403
-    for mid in ids:
-        msg = conn.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        cur = conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,forwarded_from_id) VALUES(?,?,?,?,?)",
-                           (ctype, target, u["id"], msg["content"], msg["sender_id"]))
-        out.append(cur.lastrowid)
-    conn.commit(); conn.close()
-    return jsonify(ok=True, ids=out)
-
-# ---------- GROUPS ----------
-def perm_def():
-    return {"can_add_members": True, "can_kick": True, "can_delete_others": False,
-            "can_see_invite": True, "can_rename": False}
-
-def gpairs(g):
-    try: p = json.loads(g["admin_permissions"] or "{}")
-    except Exception: p = {}
-    base = perm_def(); base.update(p)
-    return base
-
-def gctx(conn, gid, u):
-    grp = conn.execute("SELECT * FROM groups WHERE id=?", (gid,)).fetchone()
-    if not grp: return None, None, (jsonify(ok=False, error="Группа не найдена"), 404)
-    mem = conn.execute("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (gid, u["id"])).fetchone()
-    if not mem: return grp, None, (jsonify(ok=False, error="Ты не участник этой группы"), 403)
-    return grp, mem, None
-
-@app.route("/groups", methods=["GET"])
-def groups_list():
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    rows = conn.execute("""SELECT groups.id, groups.name, group_members.role, group_members.title,
-        (SELECT MAX(id) FROM messages m WHERE m.chat_type='group' AND m.chat_id=groups.id) AS last_id
-        FROM groups JOIN group_members ON group_members.group_id=groups.id
-        WHERE group_members.user_id=?""", (u["id"],)).fetchall()
-    out = []
-    for r in rows:
-        lr = conn.execute("SELECT last_read_id FROM group_members WHERE group_id=? AND user_id=?", (r["id"], u["id"])).fetchone()["last_read_id"]
-        cnt = conn.execute("SELECT COUNT(*) c FROM messages WHERE chat_type='group' AND chat_id=? AND id>? AND sender_id!=? AND deleted=0",
-                           (r["id"], lr, u["id"])).fetchone()["c"]
-        last = conn.execute("SELECT content,sender_id,created_at FROM messages WHERE id=?", (r["last_id"],)).fetchone() if r["last_id"] else None
-        sn = conn.execute("SELECT nick FROM users WHERE id=?", (last["sender_id"],)).fetchone()["nick"] if last else ""
-        out.append({"id": r["id"], "name": r["name"], "role": r["role"], "title": r["title"],
-                    "unread": cnt, "last": dec(last["content"]) if last and not last["deleted"] else ("" if last else ""),
-                    "last_time": last["created_at"] if last else "",
-                    "last_who": sn if last else ""})
-    out.sort(key=lambda x: x["last_time"] or "", reverse=True)
-    conn.close()
-    return jsonify(ok=True, groups=out)
-
-@app.route("/groups", methods=["POST"])
-@limited("groupcreate", 5, 60)
-def group_create():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    name = (d.get("name") or "").strip()
-    if not (1 <= len(name) <= 40):
-        return jsonify(ok=False, error="Название группы: 1–40 символов"), 400
-    code = os.urandom(4).hex().upper()[:8]
-    conn = get_conn()
-    gid = conn.execute("INSERT INTO groups(name,owner_id,invite_code,admin_permissions) VALUES(?,?,?,?)",
-                       (name, u["id"], code, json.dumps(perm_def()))).lastrowid
-    conn.execute("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner')", (gid, u["id"]))
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'Группа создана','system')",
-                 (gid, u["id"], enc(f"{u['nick']} создал группу «{name}»")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True, group_id=gid, invite_code=code)
-
-@app.route("/groups/join", methods=["POST"])
-def group_join():
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    code = (d.get("code") or "").strip().upper()
-    conn = get_conn()
-    g = conn.execute("SELECT * FROM groups WHERE invite_code=?", (code,)).fetchone()
-    if not g:
-        conn.close(); return jsonify(ok=False, error="Код не найден"), 404
-    cnt = conn.execute("SELECT COUNT(*) c FROM group_members WHERE group_id=?", (g["id"],)).fetchone()["c"]
-    if cnt >= GROUP_LIMIT:
-        conn.close(); return jsonify(ok=False, error="Группа переполнена"), 400
-    if conn.execute("SELECT id FROM group_members WHERE group_id=? AND user_id=?", (g["id"], u["id"])).fetchone():
-        conn.close(); return jsonify(ok=False, error="Ты уже в этой группе"), 400
-    conn.execute("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'member')", (g["id"], u["id"]))
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                 (g["id"], u["id"], enc(f"{u['nick']} присоединился по коду")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True, group_id=g["id"], name=g["name"])
-
-@app.route("/groups/<int:gid>/messages", methods=["GET"])
-def group_messages(gid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    rows = conn.execute("SELECT * FROM messages WHERE chat_type='group' AND chat_id=? ORDER BY id DESC LIMIT 100", (gid,)).fetchall()
-    mx = conn.execute("SELECT MAX(id) m FROM messages WHERE chat_type='group' AND chat_id=?", (gid,)).fetchone()["m"]
-    conn.execute("UPDATE group_members SET last_read_id=? WHERE group_id=? AND user_id=?", (mx or 0, gid, u["id"]))
-    conn.commit()
-    members = {r["id"]: r["nick"] for r in conn.execute("SELECT users.id,users.nick FROM group_members JOIN users ON users.id=group_members.user_id WHERE group_members.group_id=?", (gid,))}
-    conn.close()
-    out = []
-    for r in reversed(rows):
-        item = msgr(r, u["id"])
-        item["sender_nick"] = members.get(r["sender_id"], "?")
-        out.append(item)
-    return jsonify(ok=True, messages=out)
-
-@app.route("/groups/<int:gid>/members", methods=["GET"])
-def group_members(gid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    rows = conn.execute("""SELECT group_members.user_id, group_members.role, group_members.title, group_members.joined_at,
-        users.nick FROM group_members JOIN users ON users.id=group_members.user_id WHERE group_id=? ORDER BY
-        CASE group_members.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, group_members.joined_at""", (gid,)).fetchall()
-    perms = gpairs(grp)
-    out = [{"user_id": r["user_id"], "nick": r["nick"], "role": r["role"], "title": r["title"],
-            "joined_at": r["joined_at"]} for r in rows]
-    conn.close()
-    return jsonify(ok=True, members=out, perms=perms, my_role=mem["role"], my_title=mem["title"])
-
-@app.route("/groups/<int:gid>/members", methods=["POST"])
-def group_add_member(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    nick = (d.get("nick") or "").strip()
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    perms = gpairs(grp)
-    if mem["role"] != "owner" and not (mem["role"] == "admin" and perms["can_add_members"]):
-        conn.close(); return jsonify(ok=False, error="Недостаточно прав"), 403
-    t = conn.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
-    if not t:
-        conn.close(); return jsonify(ok=False, error="Пользователь не найден"), 404
-    if conn.execute("SELECT id FROM group_members WHERE group_id=? AND user_id=?", (gid, t["id"])).fetchone():
-        conn.close(); return jsonify(ok=False, error="Уже в группе"), 400
-    if t["group_add_mode"] == "nobody":
-        conn.close(); return jsonify(ok=False, error=f"{t['nick']} запретил добавлять его в группы — он может вступить сам по коду"), 403
-    if t["group_add_mode"] == "friends" and not conn.execute("SELECT id FROM friends WHERE user_id=? AND friend_id=?", (t["id"], u["id"])).fetchone():
-        conn.close(); return jsonify(ok=False, error=f"{t['nick']} разрешает добавлять в группы только своим друзьям"), 403
-    cnt = conn.execute("SELECT COUNT(*) c FROM group_members WHERE group_id=?", (gid,)).fetchone()["c"]
-    if cnt >= GROUP_LIMIT:
-        conn.close(); return jsonify(ok=False, error="Группа переполнена"), 400
-    conn.execute("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'member')", (gid, t["id"]))
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                 (gid, u["id"], enc(f"{u['nick']} добавил {t['nick']}")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/members/<int:uid>", methods=["DELETE"])
-def group_kick(gid, uid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    target = conn.execute("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (gid, uid)).fetchone()
-    if not target:
-        conn.close(); return jsonify(ok=False, error="Участник не найден"), 404
-    perms = gpairs(grp)
-    ok = False
-    if mem["role"] == "owner":
-        ok = True
-    elif mem["role"] == "admin" and perms["can_kick"] and target["role"] == "member":
-        ok = True
-    if not ok:
-        conn.close(); return jsonify(ok=False, error="Недостаточно прав"), 403
-    if target["role"] == "owner":
-        conn.close(); return jsonify(ok=False, error="Владельца исключить нельзя"), 400
-    tn = conn.execute("SELECT nick FROM users WHERE id=?", (uid,)).fetchone()["nick"]
-    conn.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?", (gid, uid))
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                 (gid, u["id"], enc(f"{u['nick']} исключил {tn}")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/leave", methods=["POST"])
-def group_leave(gid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    conn.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?", (gid, u["id"]))
-    if mem["role"] == "owner":
-        nxt = conn.execute("SELECT user_id FROM group_members WHERE group_id=? AND role='admin' ORDER BY joined_at LIMIT 1", (gid,)).fetchone()
-        if nxt:
-            conn.execute("UPDATE group_members SET role='owner', title='' WHERE group_id=? AND user_id=?", (gid, nxt["user_id"]))
-            conn.execute("UPDATE groups SET owner_id=? WHERE id=?", (nxt["user_id"], gid))
-            nn = conn.execute("SELECT nick FROM users WHERE id=?", (nxt["user_id"],)).fetchone()["nick"]
-            conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                         (gid, u["id"], enc(f"{u['nick']} покинул группу. Новый владелец: {nn}")))
-            newowner = nxt["user_id"]
-        else:
-            conn.execute("DELETE FROM messages WHERE chat_type='group' AND chat_id=?", (gid,))
-            conn.execute("DELETE FROM groups WHERE id=?", (gid,))
-            conn.commit(); conn.close()
-            return jsonify(ok=True, deleted=True)
-    else:
-        conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                     (gid, u["id"], enc(f"{u['nick']} покинул группу")))
-        newowner = None
-    conn.commit(); conn.close()
-    return jsonify(ok=True, new_owner=newowner)
-
-@app.route("/groups/<int:gid>/promote", methods=["POST"])
-def group_promote(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    uid = d.get("user_id")
-    title = (d.get("title") or "").strip()
-    if len(title) > 20:
-        return jsonify(ok=False, error="Звание: до 20 символов"), 400
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    if mem["role"] != "owner":
-        conn.close(); return jsonify(ok=False, error="Роли меняет только владелец"), 403
-    t = conn.execute("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (gid, uid)).fetchone()
-    if not t or t["role"] == "owner":
-        conn.close(); return jsonify(ok=False, error="Нельзя назначить"), 400
-    conn.execute("UPDATE group_members SET role='admin', title=? WHERE group_id=? AND user_id=?", (title, gid, uid))
-    tn = conn.execute("SELECT nick FROM users WHERE id=?", (uid,)).fetchone()["nick"]
-    label = title or "админом"
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                 (gid, u["id"], enc(f"{u['nick']} назначил {tn} {label}")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/demote", methods=["POST"])
-def group_demote(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    uid = d.get("user_id")
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    if mem["role"] != "owner":
-        conn.close(); return jsonify(ok=False, error="Роли меняет только владелец"), 403
-    conn.execute("UPDATE group_members SET role='member', title='' WHERE group_id=? AND user_id=? AND role='admin'", (gid, uid))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/title", methods=["POST"])
-def group_title(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    uid = d.get("user_id")
-    title = (d.get("title") or "").strip()[:20]
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    if mem["role"] != "owner":
-        conn.close(); return jsonify(ok=False, error="Менять звания может только владелец"), 403
-    conn.execute("UPDATE group_members SET title=? WHERE group_id=? AND user_id=? AND role='admin'", (title, gid, uid))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/rename", methods=["POST"])
-def group_rename(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    name = (d.get("name") or "").strip()
-    if not (1 <= len(name) <= 40):
-        return jsonify(ok=False, error="Название: 1–40 символов"), 400
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    perms = gpairs(grp)
-    if mem["role"] != "owner" and not (mem["role"] == "admin" and perms["can_rename"]):
-        conn.close(); return jsonify(ok=False, error="Недостаточно прав"), 403
-    conn.execute("UPDATE groups SET name=? WHERE id=?", (name, gid))
-    conn.execute("INSERT INTO messages(chat_type,chat_id,sender_id,content,content_type) VALUES('group',?,?,'','system')",
-                 (gid, u["id"], enc(f"{u['nick']} переименовал группу в «{name}»")))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.route("/groups/<int:gid>/permissions", methods=["POST"])
-def group_permissions(gid):
-    u, err = need_auth()
-    if err: return err
-    d = request.get_json(force=True, silent=True) or {}
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    if mem["role"] != "owner":
-        conn.close(); return jsonify(ok=False, error="Менять права может только владелец"), 403
-    perms = perm_def()
-    for k in perms:
-        if k in d: perms[k] = bool(d[k])
-    conn.execute("UPDATE groups SET admin_permissions=? WHERE id=?", (json.dumps(perms), gid))
-    conn.commit(); conn.close()
-    return jsonify(ok=True, perms=perms)
-
-@app.route("/groups/<int:gid>/invite", methods=["GET"])
-def group_invite(gid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    perms = gpairs(grp)
-    if mem["role"] != "owner" and not (mem["role"] == "admin" and perms["can_see_invite"]):
-        conn.close(); return jsonify(ok=False, error="Недостаточно прав"), 403
-    conn.close()
-    return jsonify(ok=True, invite_code=grp["invite_code"])
-
-@app.route("/groups/<int:gid>", methods=["DELETE"])
-def group_delete(gid):
-    u, err = need_auth()
-    if err: return err
-    conn = get_conn()
-    grp, mem, error = gctx(conn, gid, u)
-    if error: conn.close(); return error
-    if mem["role"] != "owner":
-        conn.close(); return jsonify(ok=False, error="Удалить группу может только владелец"), 403
-    conn.execute("DELETE FROM messages WHERE chat_type='group' AND chat_id=?", (gid,))
-    conn.execute("DELETE FROM group_members WHERE group_id=?", (gid,))
-    conn.execute("DELETE FROM groups WHERE id=?", (gid,))
-    conn.commit(); conn.close()
-    return jsonify(ok=True)
-
-@app.errorhandler(500)
-def on_500(e):
+@app.errorhandler(Exception)
+def boom(e):
+    with open(os.path.join(BASE, "server_errors.log"), "a", encoding="utf-8") as f:
+        f.write("[" + now() + "] " + request.path + "\n" + traceback.format_exc() + "\n")
     return jsonify(ok=False, error="Внутренняя ошибка сервера"), 500
 
+
+# ---------- аутентификация ----------
+def deny_token():
+    ip = g.get("ip", "?")
+    log_threat(ip, "invalid-token", request.path)
+    if bump("tokens", ip, 20, 10):
+        engage_lockdown("аномальный трафик с " + ip, ban_ip=ip)
+    return jsonify(ok=False, error="Требуется вход"), 401
+
+
+def auth(fn):
+    @wraps(fn)
+    def w(*a, **kw):
+        raw = request.headers.get("Authorization", "")
+        tok = raw[7:] if raw.startswith("Bearer ") else raw
+        if not tok:
+            return deny_token()
+        th = hashlib.sha256(tok.encode()).hexdigest()
+        c = get_conn()
+        s = c.execute("SELECT * FROM sessions WHERE token_hash=?", (th,)).fetchone()
+        if not s or s["expires_at"] <= now():
+            c.close()
+            return deny_token()
+        u = c.execute("SELECT * FROM users WHERE id=?", (s["user_id"],)).fetchone()
+        if not u:
+            c.close()
+            return deny_token()
+        it = u["idle_timeout"] or 0
+        if it:
+            dl = s["idle_deadline"] or ""
+            if dl and dl <= now():
+                c.execute("DELETE FROM sessions WHERE id=?", (s["id"],))
+                c.commit(); c.close()
+                return jsonify(ok=False, error="Сессия закрыта: бездействие", idle=True), 401
+            c.execute("UPDATE sessions SET idle_deadline=?, expires_at=? WHERE id=?",
+                      (plus(minutes=it), plus(days=7), s["id"]))
+        else:
+            c.execute("UPDATE sessions SET expires_at=? WHERE id=?", (plus(days=7), s["id"]))
+        c.commit(); c.close()
+        g.user = u["id"]
+        g.nick = u["nick"]
+        g.user_row = u
+        g.token_hash = th
+        return fn(*a, **kw)
+    return w
+
+
+# ---------- аккаунты ----------
+@app.post("/register")
+def register():
+    if not rl("reg", 5, 10, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    nick = clean(d.get("nick", ""), 20)
+    pw = clean(d.get("password", ""), 100)
+    sec = clean(d.get("secret", ""), 100)
+    if not NICK_RE.match(nick):
+        return bad("Ник: 3-20 символов, латиница/цифры/подчёркивание")
+    if not PASS_RE.match(pw):
+        return bad("Пароль: минимум 8 символов, буквы и цифры")
+    if sec and len(sec) < 10:
+        return bad("Секретный код: минимум 10 символов")
+    c = get_conn()
+    if c.execute("SELECT 1 FROM users WHERE nick=?", (nick,)).fetchone():
+        c.close()
+        return bad("Такой ник уже занят")
+    ph = bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+    sh = bcrypt.hashpw(sec.encode(), bcrypt.gensalt()).decode() if sec else None
+    cur = c.execute("INSERT INTO users(nick,pass_hash,secret_hash) VALUES(?,?,?)", (nick, ph, sh))
+    uid = cur.lastrowid
+    c.commit(); c.close()
+    log_event(uid, "account created", ip=g.ip)
+    return jsonify(ok=True, nick=nick)
+
+
+@app.post("/login")
+def login():
+    if not rl("login", 10, 1, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    nick = clean(d.get("nick", ""), 20)
+    pw = clean(d.get("password", ""), 100)
+    c = get_conn()
+    u = c.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
+    if not u:
+        c.close()
+        log_event(None, "failed login: unknown nick", "warn", g.ip)
+        if bump("fails", g.ip, 15, 10):
+            engage_lockdown("перебор паролей с " + g.ip, ban_ip=g.ip)
+        return bad("Неверный ник или пароль")
+    if u["locked_until"] and u["locked_until"] > now():
+        c.close()
+        return bad("Аккаунт временно заблокирован, попробуйте позже")
+    if not bcrypt.checkpw(pw.encode(), (u["pass_hash"] or "").encode()):
+        fa = (u["failed_attempts"] or 0) + 1
+        if fa >= 5:
+            c.execute("UPDATE users SET failed_attempts=0, locked_until=? WHERE id=?",
+                      (plus(minutes=5), u["id"]))
+            msg = "Аккаунт заблокирован на 5 минут: слишком много неверных паролей"
+        else:
+            c.execute("UPDATE users SET failed_attempts=? WHERE id=?", (fa, u["id"]))
+            msg = "Неверный ник или пароль"
+        c.commit(); c.close()
+        log_event(u["id"], "failed login", "warn", g.ip)
+        if bump("fails", g.ip, 15, 10):
+            engage_lockdown("перебор паролей с " + g.ip, ban_ip=g.ip)
+        return bad(msg)
+    c.execute("UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?", (u["id"],))
+    tok = secrets.token_urlsafe(32)
+    c.execute("INSERT INTO sessions(user_id,token_hash,expires_at,device) VALUES(?,?,?,?)",
+              (u["id"], hashlib.sha256(tok.encode()).hexdigest(), plus(days=7),
+               clean(d.get("device", ""), 60) or "web"))
+    c.commit(); c.close()
+    log_event(u["id"], "login", ip=g.ip)
+    return jsonify(ok=True, token=tok, nick=u["nick"], has_recovery=bool(u["secret_hash"]))
+
+
+@app.post("/recover")
+def recover():
+    if not rl("recover", 5, 5, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    nick = clean(d.get("nick", ""), 20)
+    sec = clean(d.get("secret", ""), 100)
+    pw = clean(d.get("new_password", ""), 100)
+    if not PASS_RE.match(pw):
+        return bad("Пароль: минимум 8 символов, буквы и цифры")
+    c = get_conn()
+    u = c.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
+    if not u or not u["secret_hash"] or not sec or \
+            not bcrypt.checkpw(sec.encode(), u["secret_hash"].encode()):
+        c.close()
+        log_event(u["id"] if u else None, "failed recovery", "warn", g.ip)
+        if bump("fails", g.ip, 15, 10):
+            engage_lockdown("перебор кодов восстановления с " + g.ip, ban_ip=g.ip)
+        return bad("Ник и код не совпадают")
+    c.execute("UPDATE users SET pass_hash=?, failed_attempts=0, locked_until=NULL WHERE id=?",
+              (bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode(), u["id"]))
+    c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+    c.commit(); c.close()
+    log_event(u["id"], "password reset via recovery code", "warn", g.ip)
+    return jsonify(ok=True, msg="Пароль обновлён, войдите заново")
+
+
+@app.get("/me")
+@auth
+def me_info():
+    u = g.user_row
+    return jsonify(ok=True, user={"id": u["id"], "nick": u["nick"],
+        "created_at": u["created_at"], "avatar_color": u["avatar_color"],
+        "idle_timeout": u["idle_timeout"], "has_secret": bool(u["secret_hash"])})
+
+
+@app.post("/me/update")
+@auth
+def me_update():
+    d = request.get_json(silent=True) or {}
+    color = clean(d.get("avatar_color", ""), 7)
+    idle = d.get("idle_timeout", None)
+    c = get_conn()
+    if color:
+        if not COLOR_RE.match(color):
+            c.close()
+            return bad("Цвет: формат #RRGGBB")
+        c.execute("UPDATE users SET avatar_color=? WHERE id=?", (color, g.user))
+    if idle is not None:
+        if idle not in (0, 15, 30, 60):
+            c.close()
+            return bad("Авто-выход: 0 (выкл), 15, 30 или 60 минут")
+        c.execute("UPDATE users SET idle_timeout=? WHERE id=?", (idle, g.user))
+    c.commit(); c.close()
+    log_event(g.user, "profile updated", ip=g.ip)
+    return jsonify(ok=True)
+
+
+@app.post("/password/change")
+@auth
+def password_change():
+    if not rl("pwd", 5, 10, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    old = clean(d.get("old", ""), 100)
+    new = clean(d.get("new", ""), 100)
+    if not bcrypt.checkpw(old.encode(), (g.user_row["pass_hash"] or "").encode()):
+        log_event(g.user, "password change failed", "warn", g.ip)
+        return bad("Старый пароль неверен")
+    if not PASS_RE.match(new):
+        return bad("Новый пароль: минимум 8 символов, буквы и цифры")
+    c = get_conn()
+    c.execute("UPDATE users SET pass_hash=? WHERE id=?",
+              (bcrypt.hashpw(new.encode(), bcrypt.gensalt()).decode(), g.user))
+    c.commit(); c.close()
+    log_event(g.user, "password changed", "warn", g.ip)
+    return jsonify(ok=True)
+
+
+@app.post("/secret/set")
+@auth
+def secret_set():
+    if not rl("secret", 5, 10, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    pw = clean(d.get("password", ""), 100)
+    code = clean(d.get("code", ""), 100)
+    if len(code) < 10:
+        return bad("Секретный код: минимум 10 символов")
+    if not bcrypt.checkpw(pw.encode(), (g.user_row["pass_hash"] or "").encode()):
+        log_event(g.user, "secret change failed", "warn", g.ip)
+        return bad("Пароль неверен")
+    c = get_conn()
+    c.execute("UPDATE users SET secret_hash=? WHERE id=?",
+              (bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode(), g.user))
+    c.commit(); c.close()
+    log_event(g.user, "recovery code set", "warn", g.ip)
+    return jsonify(ok=True)
+
+
+# ---------- сессии ----------
+@app.get("/sessions")
+@auth
+def list_sessions():
+    c = get_conn()
+    rows = c.execute("SELECT id, created_at, expires_at, device FROM sessions WHERE user_id=? ORDER BY id DESC",
+                     (g.user,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["current"] = False
+        out.append(d)
+    cur = c.execute("SELECT id FROM sessions WHERE token_hash=?", (g.token_hash,)).fetchone()
+    c.close()
+    if cur:
+        for d in out:
+            if d["id"] == cur[0]:
+                d["current"] = True
+    return jsonify(ok=True, sessions=out)
+
+
+@app.post("/sessions/revoke")
+@auth
+def revoke_session():
+    d = request.get_json(silent=True) or {}
+    sid = d.get("id", 0)
+    c = get_conn()
+    c.execute("DELETE FROM sessions WHERE id=? AND user_id=?", (sid, g.user))
+    c.commit(); c.close()
+    log_event(g.user, "session revoked", "warn", g.ip, "id=" + str(sid))
+    return jsonify(ok=True)
+
+
+@app.post("/sessions/revoke_all")
+@auth
+def revoke_all():
+    c = get_conn()
+    c.execute("DELETE FROM sessions WHERE user_id=?", (g.user,))
+    c.commit(); c.close()
+    log_event(g.user, "signed out everywhere", "warn", g.ip)
+    return jsonify(ok=True)
+
+# ---------- друзья ----------
+@app.get("/users/search")
+@auth
+def users_search():
+    q = clean(request.args.get("q", ""), 30).replace("%", "\\%").replace("_", "\\_")
+    if len(q) < 2:
+        return jsonify(ok=True, users=[])
+    c = get_conn()
+    rows = c.execute(
+        "SELECT id, nick, avatar_color FROM users WHERE nick LIKE ? ESCAPE '\\' AND id!=? LIMIT 10",
+        ("%" + q + "%", g.user)).fetchall()
+    c.close()
+    return jsonify(ok=True, users=[dict(r) for r in rows])
+
+
+@app.post("/friends/request")
+@auth
+def fr_request():
+    if not rl("freq", 10, 5, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    nick = clean(d.get("nick", ""), 20)
+    c = get_conn()
+    u = c.execute("SELECT id FROM users WHERE nick=?", (nick,)).fetchone()
+    if not u:
+        c.close()
+        return bad("Пользователь не найден")
+    if u["id"] == g.user:
+        c.close()
+        return bad("Заявка самому себе - это уже слишком")
+    if c.execute("SELECT 1 FROM friends WHERE user_id=? AND friend_id=?", (u["id"], g.user)).fetchone():
+        c.close()
+        return bad("Вы уже друзья")
+    c.execute("INSERT OR IGNORE INTO friend_requests(from_id,to_id) VALUES(?,?)", (g.user, u["id"]))
+    c.commit(); c.close()
+    log_event(g.user, "friend request sent", detail="to " + nick)
+    return jsonify(ok=True)
+
+
+@app.post("/friends/respond")
+@auth
+def fr_respond():
+    d = request.get_json(silent=True) or {}
+    rid = d.get("request_id", 0)
+    accept = bool(d.get("accept"))
+    c = get_conn()
+    r = c.execute("SELECT * FROM friend_requests WHERE id=? AND to_id=?", (rid, g.user)).fetchone()
+    if not r:
+        c.close()
+        return bad("Заявка не найдена")
+    if accept:
+        c.execute("INSERT OR IGNORE INTO friends(user_id,friend_id) VALUES(?,?)", (g.user, r["from_id"]))
+        c.execute("INSERT OR IGNORE INTO friends(user_id,friend_id) VALUES(?,?)", (r["from_id"], g.user))
+        ex = c.execute("""SELECT ch.id FROM chats ch
+            JOIN chat_members a ON a.chat_id=ch.id AND a.user_id=?
+            JOIN chat_members b ON b.chat_id=ch.id AND b.user_id=?
+            WHERE ch.type='private'""", (g.user, r["from_id"])).fetchone()
+        if not ex:
+            cur = c.execute("INSERT INTO chats(type) VALUES('private')")
+            cid = cur.lastrowid
+            c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'owner')", (cid, g.user))
+            c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'member')", (cid, r["from_id"]))
+        c.execute("DELETE FROM friend_requests WHERE id=?", (rid,))
+    else:
+        c.execute("DELETE FROM friend_requests WHERE id=?", (rid,))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.get("/friends")
+@auth
+def list_friends():
+    c = get_conn()
+    rows = c.execute("""SELECT u.id, u.nick, u.avatar_color FROM friends f
+        JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.nick""", (g.user,)).fetchall()
+    c.close()
+    return jsonify(ok=True, friends=[dict(r) for r in rows])
+
+
+@app.get("/requests")
+@auth
+def list_requests():
+    c = get_conn()
+    rows = c.execute("""SELECT r.id, u.nick, u.avatar_color, r.created_at FROM friend_requests r
+        JOIN users u ON u.id=r.from_id WHERE r.to_id=? ORDER BY r.id DESC""", (g.user,)).fetchall()
+    c.close()
+    return jsonify(ok=True, requests=[dict(r) for r in rows])
+
+
+@app.delete("/friends/<int:fid>")
+@auth
+def unfriend(fid):
+    c = get_conn()
+    c.execute("DELETE FROM friends WHERE (user_id=? AND friend_id=?) OR (user_id=? AND friend_id=?)",
+              (g.user, fid, fid, g.user))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+# ---------- чаты: общие помощники ----------
+def member(chat_id, user_id):
+    c = get_conn()
+    r = c.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",
+                  (chat_id, user_id)).fetchone()
+    c.close()
+    return r["role"] if r else None
+
+
+def need_member(chat_id, roles=None):
+    role = member(chat_id, g.user)
+    if role is None:
+        raise ApiError("Нет доступа к этому чату", 403)
+    if roles and role not in roles:
+        raise ApiError("Недостаточно прав для этого действия", 403)
+    return role
+
+
+def chat_row(chat_id):
+    c = get_conn()
+    r = c.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+    c.close()
+    return r
+
+
+def purge_expired():
+    c = get_conn()
+    rows = c.execute("SELECT id FROM chats WHERE expires_at != '' AND expires_at <= ?",
+                     (now(),)).fetchall()
+    for r in rows:
+        atts = c.execute("SELECT attachment_path FROM messages WHERE chat_id=? AND attachment_path!=''",
+                         (r["id"],)).fetchall()
+        for a in atts:
+            p = os.path.join(UPLOAD_DIR, a["attachment_path"])
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        c.execute("DELETE FROM messages WHERE chat_id=?", (r["id"],))
+        c.execute("DELETE FROM chat_members WHERE chat_id=?", (r["id"],))
+        c.execute("DELETE FROM pinned WHERE chat_id=?", (r["id"],))
+        c.execute("DELETE FROM chats WHERE id=?", (r["id"],))
+    c.commit(); c.close()
+
+
+def msg_json(m, c, uid):
+    out = {"id": m["id"], "chat_id": m["chat_id"], "sender_id": m["sender_id"],
+           "sender": m["sender"], "content": dec(m["content"]),
+           "content_type": m["content_type"], "edited": bool(m["edited"]),
+           "deleted": bool(m["deleted"]), "created_at": m["created_at"],
+           "forwarded_from_id": m["forwarded_from_id"]}
+    if m["attachment_path"]:
+        out["attachment"] = {"path": m["attachment_path"],
+                             "name": dec(m["attachment_name"]), "size": m["attachment_size"]}
+    else:
+        out["attachment"] = None
+    rx = c.execute("""SELECT emoji, COUNT(*) n, MAX(user_id=?) mine FROM reactions
+        WHERE message_id=? GROUP BY emoji""", (uid, m["id"])).fetchall()
+    out["reactions"] = [{"emoji": r["emoji"], "count": r["n"], "mine": bool(r["mine"])} for r in rx]
+    p = c.execute("SELECT question, options FROM polls WHERE message_id=?", (m["id"],)).fetchone()
+    if p:
+        opts = json.loads(p["options"])
+        votes = {r["option_idx"]: r["n"] for r in c.execute(
+            "SELECT option_idx, COUNT(*) n FROM poll_votes WHERE message_id=? GROUP BY option_idx",
+            (m["id"],))}
+        mine = c.execute("SELECT option_idx FROM poll_votes WHERE message_id=? AND user_id=?",
+                         (m["id"], uid)).fetchone()
+        out["poll"] = {"question": dec(p["question"]), "options": opts,
+                       "votes": [votes.get(i, 0) for i in range(len(opts))],
+                       "total": sum(votes.values()),
+                       "mine": (mine["option_idx"] if mine else None)}
+    ch = c.execute("SELECT title FROM checklists WHERE message_id=?", (m["id"],)).fetchone()
+    if ch:
+        items = [{"idx": r["idx"], "text": dec(r["text"]), "done": bool(r["done"])}
+                 for r in c.execute("SELECT idx, text, done FROM checklist_items WHERE message_id=? ORDER BY idx",
+                                    (m["id"],))]
+        out["checklist"] = {"title": dec(ch["title"]), "items": items}
+    pin = c.execute("SELECT 1 FROM pinned WHERE chat_id=? AND message_id=?",
+                    (m["chat_id"], m["id"])).fetchone()
+    out["pinned"] = bool(pin)
+    return out
+
+
+# ---------- чаты: список и создание ----------
+@app.get("/chats")
+@auth
+def list_chats():
+    purge_expired()
+    c = get_conn()
+    rows = c.execute("""SELECT ch.* FROM chats ch
+        JOIN chat_members cm ON cm.chat_id=ch.id AND cm.user_id=? ORDER BY ch.id DESC""",
+                     (g.user,)).fetchall()
+    out = []
+    for ch in rows:
+        d = dict(ch)
+        d["peer"] = None
+        if ch["type"] == "private":
+            p = c.execute("""SELECT u.id, u.nick, u.avatar_color FROM chat_members cm2
+                JOIN users u ON u.id=cm2.user_id WHERE cm2.chat_id=? AND cm2.user_id!=?""",
+                          (ch["id"], g.user)).fetchone()
+            d["peer"] = dict(p) if p else None
+        unread = c.execute("""SELECT COUNT(*) FROM messages m
+            LEFT JOIN chat_members cm3 ON cm3.chat_id=m.chat_id AND cm3.user_id=?
+            WHERE m.chat_id=? AND m.sender_id!=? AND m.deleted=0
+              AND m.created_at > COALESCE(cm3.last_read,'')""",
+                           (g.user, ch["id"], g.user)).fetchone()[0]
+        d["unread"] = unread
+        if ch["type"] == "group":
+            d["members"] = [dict(r) for r in c.execute(
+                """SELECT u.id, u.nick, u.avatar_color, cm.role FROM chat_members cm
+                JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? ORDER BY u.nick""", (ch["id"],))]
+        else:
+            d["members"] = []
+        last = c.execute("""SELECT m.content, m.content_type, m.created_at, m.sender_id, m.deleted,
+            u.nick sender FROM messages m JOIN users u ON u.id=m.sender_id
+            WHERE m.chat_id=? ORDER BY m.id DESC LIMIT 1""", (ch["id"],)).fetchone()
+        d["last"] = dict(last) if last else None
+        out.append(d)
+    c.close()
+    return jsonify(ok=True, chats=out)
+
+
+@app.post("/chats")
+@auth
+def create_chat():
+    d = request.get_json(silent=True) or {}
+    try:
+        fid = int(d.get("friend_id", 0) or 0)
+    except (TypeError, ValueError):
+        return bad("Некорректный друг")
+    if fid == g.user:
+        return bad("Нельзя создать чат с самим собой")
+    c = get_conn()
+    if not c.execute("SELECT 1 FROM friends WHERE user_id=? AND friend_id=?", (g.user, fid)).fetchone():
+        c.close()
+        return bad("Чаты создаются только с друзьями")
+    ex = c.execute("""SELECT ch.id FROM chats ch
+        JOIN chat_members a ON a.chat_id=ch.id AND a.user_id=?
+        JOIN chat_members b ON b.chat_id=ch.id AND b.user_id=?
+        WHERE ch.type='private'""", (g.user, fid)).fetchone()
+    if ex:
+        cid = ex[0]
+    else:
+        cur = c.execute("INSERT INTO chats(type) VALUES('private')")
+        cid = cur.lastrowid
+        c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'owner')", (cid, g.user))
+        c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'member')", (cid, fid))
+    c.commit(); c.close()
+    return jsonify(ok=True, chat_id=cid)
+
+
+TTL_MAP = {"1h": lambda: plus(hours=1), "24h": lambda: plus(hours=24),
+           "7d": lambda: plus(days=7), "none": lambda: ""}
+
+
+@app.post("/chats/temp")
+@auth
+def create_temp_chat():
+    d = request.get_json(silent=True) or {}
+    try:
+        fid = int(d.get("friend_id", 0) or 0)
+    except (TypeError, ValueError):
+        return bad("Некорректный друг")
+    ttl = d.get("ttl", "24h")
+    if ttl not in TTL_MAP:
+        return bad("Неизвестный срок жизни")
+    if fid == g.user:
+        return bad("Нельзя создать чат с самим собой")
+    c = get_conn()
+    if not c.execute("SELECT 1 FROM friends WHERE user_id=? AND friend_id=?", (g.user, fid)).fetchone():
+        c.close()
+        return bad("Чаты создаются только с друзьями")
+    cur = c.execute("INSERT INTO chats(type,expires_at) VALUES('private',?)", (TTL_MAP[ttl](),))
+    cid = cur.lastrowid
+    c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'owner')", (cid, g.user))
+    c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'member')", (cid, fid))
+    c.commit(); c.close()
+    log_event(g.user, "temp chat created", ip=g.ip, detail="ttl=" + ttl)
+    return jsonify(ok=True, chat_id=cid)
+
+
+@app.get("/chats/<int:cid>")
+@auth
+def chat_detail(cid):
+    need_member(cid)
+    ch = chat_row(cid)
+    if not ch:
+        return bad("Чат не найден")
+    c = get_conn()
+    d = dict(ch)
+    if ch["type"] == "private":
+        p = c.execute("""SELECT u.id, u.nick, u.avatar_color FROM chat_members cm
+            JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? AND cm.user_id!=?""",
+                      (cid, g.user)).fetchone()
+        d["peer"] = dict(p) if p else None
+        d["members"] = []
+    else:
+        d["peer"] = None
+        d["members"] = [dict(r) for r in c.execute(
+            """SELECT u.id, u.nick, u.avatar_color, cm.role FROM chat_members cm
+            JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? ORDER BY u.nick""", (cid,))]
+    pinned = c.execute("""SELECT m.*, u.nick sender FROM pinned pn
+        JOIN messages m ON m.id=pn.message_id JOIN users u ON u.id=m.sender_id
+        WHERE pn.chat_id=? ORDER BY pn.message_id""", (cid,)).fetchall()
+    d["pinned"] = [msg_json(m, c, g.user) for m in pinned]
+    d["my_role"] = member(cid, g.user)
+    c.close()
+    return jsonify(ok=True, chat=d)
+
+
+@app.delete("/chats/<int:cid>")
+@auth
+def delete_chat(cid):
+    role = need_member(cid)
+    ch = chat_row(cid)
+    if ch["type"] == "group" and role != "owner":
+        return bad("Удалить группу может только владелец")
+    c = get_conn()
+    for a in c.execute("SELECT attachment_path FROM messages WHERE chat_id=? AND attachment_path!=''",
+                       (cid,)).fetchall():
+        p = os.path.join(UPLOAD_DIR, a["attachment_path"])
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    c.execute("DELETE FROM messages WHERE chat_id=?", (cid,))
+    c.execute("DELETE FROM chat_members WHERE chat_id=?", (cid,))
+    c.execute("DELETE FROM pinned WHERE chat_id=?", (cid,))
+    c.execute("DELETE FROM chats WHERE id=?", (cid,))
+    c.commit(); c.close()
+    log_event(g.user, "chat deleted", "warn", g.ip, "chat=" + str(cid))
+    return jsonify(ok=True)
+
+
+@app.post("/chats/<int:cid>/read")
+@auth
+def mark_read(cid):
+    need_member(cid)
+    c = get_conn()
+    c.execute("UPDATE chat_members SET last_read=? WHERE chat_id=? AND user_id=?",
+              (now(), cid, g.user))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+# ---------- группы ----------
+@app.post("/groups")
+@auth
+def create_group():
+    d = request.get_json(silent=True) or {}
+    name = clean(d.get("name", ""), 60)
+    ttl = d.get("ttl", "none")
+    members = d.get("member_ids") or []
+    if not name:
+        return bad("Название группы обязательно")
+    if not isinstance(members, list) or len(members) > 49:
+        return bad("До 50 участников")
+    if ttl not in TTL_MAP:
+        return bad("Неизвестный срок жизни")
+    c = get_conn()
+    cur = c.execute("INSERT INTO chats(type,name,owner_id,expires_at) VALUES('group',?,?,?)",
+                    (name, g.user, TTL_MAP[ttl]()))
+    cid = cur.lastrowid
+    c.execute("INSERT INTO chat_members(chat_id,user_id,role) VALUES(?,?,'owner')", (cid, g.user))
+    for m in members:
+        try:
+            uid = int(m)
+        except (TypeError, ValueError):
+            continue
+        if uid == g.user:
+            continue
+        if c.execute("SELECT 1 FROM friends WHERE user_id=? AND friend_id=?", (g.user, uid)).fetchone():
+            c.execute("INSERT OR IGNORE INTO chat_members(chat_id,user_id,role) VALUES(?,?,'member')",
+                      (cid, uid))
+    c.commit(); c.close()
+    log_event(g.user, "group created", ip=g.ip, detail=name)
+    return jsonify(ok=True, chat_id=cid)
+
+
+@app.get("/groups")
+@auth
+def list_groups():
+    c = get_conn()
+    rows = c.execute("""SELECT ch.* FROM chats ch
+        JOIN chat_members cm ON cm.chat_id=ch.id AND cm.user_id=?
+        WHERE ch.type='group' ORDER BY ch.id DESC""", (g.user,)).fetchall()
+    out = []
+    for ch in rows:
+        d = dict(ch)
+        d["unread"] = c.execute("""SELECT COUNT(*) FROM messages m
+            LEFT JOIN chat_members cm3 ON cm3.chat_id=m.chat_id AND cm3.user_id=?
+            WHERE m.chat_id=? AND m.sender_id!=? AND m.deleted=0
+              AND m.created_at > COALESCE(cm3.last_read,'')""",
+                                (g.user, ch["id"], g.user)).fetchone()[0]
+        d["members"] = [dict(r) for r in c.execute(
+            """SELECT u.id, u.nick, u.avatar_color, cm.role FROM chat_members cm
+            JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? ORDER BY u.nick""", (ch["id"],))]
+        last = c.execute("""SELECT m.content, m.content_type, m.created_at, m.deleted, u.nick sender
+            FROM messages m JOIN users u ON u.id=m.sender_id
+            WHERE m.chat_id=? ORDER BY m.id DESC LIMIT 1""", (ch["id"],)).fetchone()
+        d["last"] = dict(last) if last else None
+        out.append(d)
+    c.close()
+    return jsonify(ok=True, groups=out)
+
+
+@app.post("/groups/<int:cid>/invite")
+@auth
+def group_invite(cid):
+    need_member(cid, ("owner", "admin"))
+    d = request.get_json(silent=True) or {}
+    try:
+        uid = int(d.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        return bad("Некорректный пользователь")
+    c = get_conn()
+    cnt = c.execute("SELECT COUNT(*) FROM chat_members WHERE chat_id=?", (cid,)).fetchone()[0]
+    if cnt >= 50:
+        c.close()
+        return bad("Лимит группы: 50 участников")
+    if c.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+        c.execute("INSERT OR IGNORE INTO chat_members(chat_id,user_id,role) VALUES(?,?,'member')",
+                  (cid, uid))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.post("/groups/<int:cid>/kick")
+@auth
+def group_kick(cid):
+    role = need_member(cid, ("owner", "admin"))
+    d = request.get_json(silent=True) or {}
+    try:
+        uid = int(d.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        return bad("Некорректный пользователь")
+    c = get_conn()
+    t = c.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?", (cid, uid)).fetchone()
+    if not t:
+        c.close()
+        return bad("Участник не найден")
+    if t["role"] == "owner":
+        c.close()
+        return bad("Владельца нельзя исключить")
+    if role == "admin" and t["role"] == "admin":
+        c.close()
+        return bad("Админ не может исключить админа")
+    c.execute("DELETE FROM chat_members WHERE chat_id=? AND user_id=?", (cid, uid))
+    c.commit(); c.close()
+    log_event(g.user, "member kicked", "warn", g.ip, "chat=" + str(cid))
+    return jsonify(ok=True)
+
+
+@app.post("/groups/<int:cid>/role")
+@auth
+def group_role(cid):
+    need_member(cid, ("owner",))
+    d = request.get_json(silent=True) or {}
+    try:
+        uid = int(d.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        return bad("Некорректный пользователь")
+    role = clean(d.get("role", ""), 10)
+    if role not in ("admin", "member"):
+        return bad("Роль: admin или member")
+    c = get_conn()
+    t = c.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?", (cid, uid)).fetchone()
+    if not t or t["role"] == "owner":
+        c.close()
+        return bad("Нельзя менять роль владельца")
+    c.execute("UPDATE chat_members SET role=? WHERE chat_id=? AND user_id=?", (role, cid, uid))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.delete("/groups/<int:cid>/leave")
+@auth
+def group_leave(cid):
+    role = need_member(cid)
+    c = get_conn()
+    if role == "owner":
+        for a in c.execute("SELECT attachment_path FROM messages WHERE chat_id=? AND attachment_path!=''",
+                           (cid,)).fetchall():
+            p = os.path.join(UPLOAD_DIR, a["attachment_path"])
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        c.execute("DELETE FROM messages WHERE chat_id=?", (cid,))
+        c.execute("DELETE FROM chat_members WHERE chat_id=?", (cid,))
+        c.execute("DELETE FROM pinned WHERE chat_id=?", (cid,))
+        c.execute("DELETE FROM chats WHERE id=?", (cid,))
+    else:
+        c.execute("DELETE FROM chat_members WHERE chat_id=? AND user_id=?", (cid, g.user))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+# ---------- сообщения ----------
+@app.get("/chats/<int:cid>/messages")
+@app.get("/groups/<int:cid>/messages")
+@auth
+def list_messages(cid):
+    need_member(cid)
+    after = request.args.get("after", 0, type=int)
+    c = get_conn()
+    rows = c.execute("""SELECT m.*, u.nick sender FROM messages m
+        JOIN users u ON u.id=m.sender_id WHERE m.chat_id=? AND m.id>? ORDER BY m.id""",
+                     (cid, after)).fetchall()
+    out = [msg_json(m, c, g.user) for m in rows]
+    c.execute("UPDATE chat_members SET last_read=? WHERE chat_id=? AND user_id=?",
+              (now(), cid, g.user))
+    c.commit(); c.close()
+    return jsonify(ok=True, messages=out)
+
+
+@app.post("/chats/<int:cid>/messages")
+@app.post("/groups/<int:cid>/messages")
+@auth
+def send_message(cid):
+    need_member(cid)
+    if not rl("msg", 40, 1, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    ct = d.get("content_type", "text")
+    if ct not in CT_OK:
+        return bad("Неизвестный тип сообщения")
+    content = clean(d.get("content", ""), 4000)
+    if ct == "text" and not content:
+        return bad("Пустое сообщение")
+    att = d.get("attachment") or None
+    if att:
+        if not isinstance(att, dict) or not NAME_RE.match(str(att.get("path", ""))):
+            return bad("Некорректное вложение")
+        if att.get("size", 0) and int(att.get("size", 0)) > 5 * 1024 * 1024:
+            return bad("Вложение больше 5 МБ")
+    q = opts = ttl_hdr = items = None
+    if ct == "poll":
+        q = clean(d.get("question", ""), 200)
+        opts = [clean(o, 120) for o in (d.get("options") or [])]
+        if not q or len(opts) < 2 or len(opts) > 6 or any(not o for o in opts):
+            return bad("Опрос: вопрос и 2-6 непустых вариантов")
+    if ct == "checklist":
+        ttl_hdr = clean(d.get("title", ""), 200)
+        items = [clean(i, 200) for i in (d.get("items") or [])]
+        if not ttl_hdr or not items or len(items) > 20 or any(not i for i in items):
+            return bad("Чек-лист: заголовок и до 20 непустых пунктов")
+    c = get_conn()
+    cur = c.execute("""INSERT INTO messages(chat_id, sender_id, content, content_type,
+        attachment_path, attachment_name, attachment_size) VALUES(?,?,?,?,?,?,?)""",
+                    (cid, g.user, enc(content), ct,
+                     (att or {}).get("path", ""), enc((att or {}).get("name", "")),
+                     int((att or {}).get("size", 0) or 0)))
+    mid = cur.lastrowid
+    if ct == "poll":
+        c.execute("INSERT INTO polls(message_id, question, options) VALUES(?,?,?)",
+                  (mid, enc(q), json.dumps(opts, ensure_ascii=False)))
+    if ct == "checklist":
+        c.execute("INSERT INTO checklists(message_id, title) VALUES(?,?)", (mid, enc(ttl_hdr)))
+        for i, t in enumerate(items):
+            c.execute("INSERT INTO checklist_items(message_id, idx, text) VALUES(?,?,?)",
+                      (mid, i, enc(t)))
+    c.execute("UPDATE chat_members SET last_read=? WHERE chat_id=? AND user_id=?",
+              (now(), cid, g.user))
+    row = c.execute("""SELECT m.*, u.nick sender FROM messages m
+        JOIN users u ON u.id=m.sender_id WHERE m.id=?""", (mid,)).fetchone()
+    out = msg_json(row, c, g.user)
+    c.commit(); c.close()
+    return jsonify(ok=True, message=out)
+
+
+@app.get("/messages/<int:mid>")
+@auth
+def get_one_message(mid):
+    c = get_conn()
+    m = c.execute("""SELECT m.*, u.nick sender FROM messages m
+        JOIN users u ON u.id=m.sender_id WHERE m.id=?""", (mid,)).fetchone()
+    if not m:
+        c.close()
+        return bad("Сообщение не найдено")
+    if member(m["chat_id"], g.user) is None:
+        c.close()
+        raise ApiError("Нет доступа к этому сообщению", 403)
+    out = msg_json(m, c, g.user)
+    c.close()
+    return jsonify(ok=True, message=out)
+
+
+@app.post("/messages/edit/<int:mid>")
+@auth
+def edit_message(mid):
+    if not rl("edit", 20, 1, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    content = clean(d.get("content", ""), 4000)
+    c = get_conn()
+    m = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not m or m["deleted"] or m["content_type"] == "system":
+        c.close()
+        return bad("Сообщение не найдено")
+    if m["sender_id"] != g.user:
+        c.close()
+        raise ApiError("Редактировать можно только свои сообщения", 403)
+    if m["content_type"] not in ("text",):
+        c.close()
+        return bad("Этот тип сообщения не редактируется")
+    c.execute("UPDATE messages SET content=?, edited=1 WHERE id=?", (enc(content), mid))
+    row = c.execute("""SELECT m.*, u.nick sender FROM messages m
+        JOIN users u ON u.id=m.sender_id WHERE m.id=?""", (mid,)).fetchone()
+    out = msg_json(row, c, g.user)
+    c.commit(); c.close()
+    return jsonify(ok=True, message=out)
+
+
+@app.post("/messages/delete/<int:mid>")
+@auth
+def delete_message(mid):
+    d = request.get_json(silent=True) or {}
+    for_all = bool(d.get("for_all"))
+    c = get_conn()
+    m = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not m:
+        c.close()
+        return bad("Сообщение не найдено")
+    role = member(m["chat_id"], g.user)
+    if role is None:
+        c.close()
+        raise ApiError("Нет доступа", 403)
+    ch = c.execute("SELECT type, owner_id FROM chats WHERE id=?", (m["chat_id"],)).fetchone()
+    can_all = m["sender_id"] == g.user or \
+        (ch["type"] == "group" and role in ("owner", "admin"))
+    if for_all and not can_all:
+        c.close()
+        raise ApiError("Удалять для всех может автор, админ или владелец", 403)
+    if for_all:
+        c.execute("UPDATE messages SET deleted=1, content='', attachment_path='', attachment_name='' WHERE id=?", (mid,))
+        c.execute("DELETE FROM reactions WHERE message_id=?", (mid,))
+        c.execute("DELETE FROM polls WHERE message_id=?", (mid,))
+        c.execute("DELETE FROM poll_votes WHERE message_id=?", (mid,))
+        c.execute("DELETE FROM checklists WHERE message_id=?", (mid,))
+        c.execute("DELETE FROM checklist_items WHERE message_id=?", (mid,))
+        c.execute("DELETE FROM pinned WHERE message_id=?", (mid,))
+        if m["attachment_path"]:
+            p = os.path.join(UPLOAD_DIR, m["attachment_path"])
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    else:
+        c.execute("UPDATE messages SET deleted=1 WHERE id=?", (mid,))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.post("/messages/forward")
+@auth
+def forward():
+    if not rl("fwd", 20, 1, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    mid = d.get("message_id", 0)
+    targets = d.get("targets") or []
+    if not isinstance(targets, list) or not targets or len(targets) > 10:
+        return bad("Выберите от 1 до 10 чатов для пересылки")
+    c = get_conn()
+    src = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not src or src["deleted"] or src["content_type"] == "system":
+        c.close()
+        return bad("Это сообщение пересылать нельзя")
+    if member(src["chat_id"], g.user) is None:
+        c.close()
+        raise ApiError("Нет доступа к исходному сообщению", 403)
+    out = []
+    for t in targets:
+        try:
+            tcid = int(t)
+        except (TypeError, ValueError):
+            continue
+        if member(tcid, g.user) is None:
+            continue
+        cur = c.execute("""INSERT INTO messages(chat_id, sender_id, content, content_type,
+            forwarded_from_id, attachment_path, attachment_name, attachment_size)
+            VALUES(?,?,?,?,?,?,?,?)""",
+                        (tcid, g.user, src["content"], src["content_type"], src["id"],
+                         src["attachment_path"], src["attachment_name"], src["attachment_size"]))
+        new_id = cur.lastrowid
+        p = c.execute("SELECT question, options FROM polls WHERE message_id=?", (mid,)).fetchone()
+        if p:
+            c.execute("INSERT INTO polls(message_id, question, options) VALUES(?,?,?)",
+                      (new_id, p["question"], p["options"]))
+        chl = c.execute("SELECT title FROM checklists WHERE message_id=?", (mid,)).fetchone()
+        if chl:
+            c.execute("INSERT INTO checklists(message_id, title) VALUES(?,?)", (new_id, chl["title"]))
+            for it in c.execute("SELECT idx, text FROM checklist_items WHERE message_id=?",
+                                (mid,)).fetchall():
+                c.execute("INSERT INTO checklist_items(message_id, idx, text) VALUES(?,?,?)",
+                          (new_id, it["idx"], it["text"]))
+        row = c.execute("""SELECT m.*, u.nick sender FROM messages m
+            JOIN users u ON u.id=m.sender_id WHERE m.id=?""", (new_id,)).fetchone()
+        out.append(msg_json(row, c, g.user))
+    c.commit(); c.close()
+    return jsonify(ok=True, messages=out)
+
+
+@app.post("/messages/react/<int:mid>")
+@auth
+def react(mid):
+    if not rl("react", 30, 1, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    emoji = clean(d.get("emoji", ""), 8)
+    if emoji not in EMOJI_OK:
+        return bad("Такая реакция не входит в белый список")
+    c = get_conn()
+    m = c.execute("SELECT chat_id, deleted FROM messages WHERE id=?", (mid,)).fetchone()
+    if not m or m["deleted"]:
+        c.close()
+        return bad("Сообщение не найдено")
+    if member(m["chat_id"], g.user) is None:
+        c.close()
+        raise ApiError("Нет доступа", 403)
+    ex = c.execute("SELECT id FROM reactions WHERE message_id=? AND user_id=?", (mid, g.user)).fetchone()
+    if ex:
+        c.execute("DELETE FROM reactions WHERE id=?", (ex[0],))
+    else:
+        c.execute("INSERT INTO reactions(message_id,user_id,emoji) VALUES(?,?,?)", (mid, g.user, emoji))
+    c.commit(); c.close()
+    return jsonify(ok=True, toggled=not bool(ex))
+
+
+# ---------- опросы и чек-листы ----------
+@app.post("/poll/<int:mid>/vote")
+@auth
+def poll_vote(mid):
+    d = request.get_json(silent=True) or {}
+    try:
+        idx = int(d.get("option_idx", -1))
+    except (TypeError, ValueError):
+        return bad("Некорректный вариант")
+    c = get_conn()
+    m = c.execute("SELECT chat_id FROM messages WHERE id=?", (mid,)).fetchone()
+    if not m or member(m["chat_id"], g.user) is None:
+        c.close()
+        raise ApiError("Нет доступа", 403)
+    p = c.execute("SELECT options FROM polls WHERE message_id=?", (mid,)).fetchone()
+    if not p:
+        c.close()
+        return bad("Это не опрос")
+    if idx < 0 or idx >= len(json.loads(p["options"])):
+        c.close()
+        return bad("Нет такого варианта")
+    c.execute("""INSERT INTO poll_votes(message_id, user_id, option_idx) VALUES(?,?,?)
+        ON CONFLICT(message_id, user_id) DO UPDATE SET option_idx=excluded.option_idx""",
+              (mid, g.user, idx))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.post("/checklist/<int:mid>/toggle")
+@auth
+def checklist_toggle(mid):
+    d = request.get_json(silent=True) or {}
+    try:
+        idx = int(d.get("idx", -1))
+    except (TypeError, ValueError):
+        return bad("Некорректный пункт")
+    c = get_conn()
+    m = c.execute("SELECT chat_id FROM messages WHERE id=?", (mid,)).fetchone()
+    if not m or member(m["chat_id"], g.user) is None:
+        c.close()
+        raise ApiError("Нет доступа", 403)
+    it = c.execute("SELECT done FROM checklist_items WHERE message_id=? AND idx=?", (mid, idx)).fetchone()
+    if not it:
+        c.close()
+        return bad("Нет такого пункта")
+    c.execute("UPDATE checklist_items SET done=? WHERE message_id=? AND idx=?",
+              (0 if it["done"] else 1, mid, idx))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+# ---------- закрепление ----------
+@app.post("/chats/<int:cid>/pin/<int:mid>")
+@app.post("/groups/<int:cid>/pin/<int:mid>")
+@auth
+def pin_msg(cid, mid):
+    role = need_member(cid)
+    ch = chat_row(cid)
+    if ch["type"] == "group" and role not in ("owner", "admin"):
+        raise ApiError("Закреплять могут админы и владелец", 403)
+    c = get_conn()
+    m = c.execute("SELECT id FROM messages WHERE id=? AND chat_id=? AND deleted=0 AND content_type!='system'",
+                  (mid, cid)).fetchone()
+    if not m:
+        c.close()
+        return bad("Сообщение не найдено")
+    c.execute("INSERT OR IGNORE INTO pinned(chat_id, message_id) VALUES(?,?)", (cid, mid))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.delete("/chats/<int:cid>/pin/<int:mid>")
+@app.delete("/groups/<int:cid>/pin/<int:mid>")
+@auth
+def unpin_msg(cid, mid):
+    need_member(cid)
+    c = get_conn()
+    c.execute("DELETE FROM pinned WHERE chat_id=? AND message_id=?", (cid, mid))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+# ---------- скрепка ----------
+ALLOWED_MIME = {"image/png": ".png", "image/jpeg": ".jpg",
+                "image/gif": ".gif", "image/webp": ".webp"}
+MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8", b"RIFF")
+
+
+@app.post("/upload")
+@auth
+def upload():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return bad("Файл не выбран")
+    if f.content_type not in ALLOWED_MIME:
+        return bad("Только PNG/JPG/GIF/WebP")
+    data = f.read()
+    if len(data) > 5 * 1024 * 1024:
+        return bad("Максимум 5 МБ")
+    if not any(data.startswith(s) for s in MAGIC):
+        return bad("Файл не похож на изображение (магическая подпись не совпала)")
+    name = secrets.token_hex(16) + ALLOWED_MIME[f.content_type]
+    with open(os.path.join(UPLOAD_DIR, name), "wb") as fp:
+        fp.write(data)
+    c = get_conn()
+    c.execute("INSERT INTO attachments(filename,mime,size) VALUES(?,?,?)",
+              (name, f.content_type, len(data)))
+    c.commit(); c.close()
+    log_event(g.user, "attachment uploaded", ip=g.ip, detail=name)
+    return jsonify(ok=True, path=name, name=clean(f.filename, 120), size=len(data))
+
+
+@app.get("/uploads/<name>")
+@auth
+def get_upload(name):
+    if not NAME_RE.match(name):
+        abort(404)
+    resp = send_from_directory(UPLOAD_DIR, name, max_age=3600)
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+# ---------- поиск, пинг, безопасность ----------
+@app.get("/search")
+@auth
+def search():
+    q = clean(request.args.get("q", ""), 60)
+    if len(q) < 2:
+        return jsonify(ok=True, results=[])
+    ql = q.lower()
+    c = get_conn()
+    chats = c.execute("""SELECT ch.id, ch.type, ch.name FROM chats ch
+        JOIN chat_members cm ON cm.chat_id=ch.id AND cm.user_id=?""", (g.user,)).fetchall()
+    results = []
+    for ch in chats:
+        title = ch["name"]
+        if ch["type"] == "private":
+            p = c.execute("""SELECT u.nick FROM chat_members cm
+                JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? AND cm.user_id!=?""",
+                          (ch["id"], g.user)).fetchone()
+            title = p["nick"] if p else "чат"
+        if ql in title.lower():
+            results.append({"kind": "chat", "chat_id": ch["id"], "title": title})
+    msgs = c.execute("""SELECT m.id, m.chat_id, m.content, m.created_at FROM messages m
+        JOIN chat_members cm ON cm.chat_id=m.chat_id AND cm.user_id=?
+        WHERE m.deleted=0 AND m.content_type='text' ORDER BY m.id DESC LIMIT 800""",
+                     (g.user,)).fetchall()
+    for m in msgs:
+        t = dec(m["content"])
+        if ql in t.lower():
+            results.append({"kind": "message", "chat_id": m["chat_id"], "message_id": m["id"],
+                            "snippet": t[:80], "created_at": m["created_at"]})
+            if len(results) >= 30:
+                break
+    c.close()
+    return jsonify(ok=True, results=results[:30])
+
+
+@app.get("/ping")
+def ping():
+    raw = request.headers.get("Authorization", "")
+    tok = raw[7:] if raw.startswith("Bearer ") else raw
+    if tok:
+        th = hashlib.sha256(tok.encode()).hexdigest()
+        c = get_conn()
+        s = c.execute("SELECT * FROM sessions WHERE token_hash=?", (th,)).fetchone()
+        if s:
+            u = c.execute("SELECT idle_timeout FROM users WHERE id=?", (s["user_id"],)).fetchone()
+            it = (u["idle_timeout"] if u else 0) or 0
+            c.execute("UPDATE sessions SET expires_at=? WHERE id=?", (plus(days=7), s["id"]))
+            if it:
+                c.execute("UPDATE sessions SET idle_deadline=? WHERE id=?",
+                          (plus(minutes=it), s["id"]))
+            c.commit()
+        c.close()
+    return jsonify(ok=True, t=now(), lockdown=LOCKDOWN["active"])
+
+
+@app.get("/security/summary")
+@auth
+def sec_summary():
+    c = get_conn()
+    sess = [dict(r) for r in c.execute(
+        "SELECT id, created_at, expires_at, device FROM sessions WHERE user_id=? ORDER BY id DESC",
+        (g.user,))]
+    cur = c.execute("SELECT id FROM sessions WHERE token_hash=?", (g.token_hash,)).fetchone()
+    for s in sess:
+        s["current"] = bool(cur) and s["id"] == cur[0]
+    logs = [dict(r) for r in c.execute(
+        """SELECT event, severity, ip, detail, created_at FROM security_log
+        WHERE user_id=? OR user_id IS NULL ORDER BY id DESC LIMIT 50""", (g.user,))]
+    threats = c.execute("SELECT COUNT(*) FROM threats").fetchone()[0]
+    c.close()
+    return jsonify(ok=True, sessions=sess, log=logs, threats_total=threats, lockdown=LOCKDOWN)
+
+
+# ---------- пульт аварийного режима ----------
+@app.get("/lockdown/status")
+def lockdown_status():
+    return jsonify(ok=True, lockdown=LOCKDOWN)
+
+
+@app.post("/lockdown/engage")
+@auth
+def lockdown_engage():
+    if not rl("engage", 3, 10, g.ip):
+        return rl_err()
+    engage_lockdown("аварийный режим запущен пользователем " + g.nick)
+    return jsonify(ok=True, lockdown=LOCKDOWN)
+
+
+@app.post("/lockdown/unlock")
+def lockdown_unlock():
+    if not rl("unlock", 5, 5, g.ip):
+        return rl_err()
+    d = request.get_json(silent=True) or {}
+    nick = clean(d.get("nick", ""), 20)
+    pw = clean(d.get("password", ""), 100)
+    sec = clean(d.get("secret", ""), 100)
+    c = get_conn()
+    u = c.execute("SELECT * FROM users WHERE nick=?", (nick,)).fetchone()
+    if not u or not bcrypt.checkpw(pw.encode(), (u["pass_hash"] or "").encode()):
+        c.close()
+        log_event(None, "unlock attempt failed", "warn", g.ip)
+        return bad("Не совпало. Изоляция продолжается")
+    if u["secret_hash"]:
+        if not sec or not bcrypt.checkpw(sec.encode(), u["secret_hash"].encode()):
+            c.close()
+            log_event(u["id"], "unlock attempt failed (code)", "warn", g.ip)
+            return bad("Не совпало. Изоляция продолжается")
+    lift_lockdown()
+    tok = secrets.token_urlsafe(32)
+    c.execute("INSERT INTO sessions(user_id,token_hash,expires_at,device) VALUES(?,?,?,?)",
+              (u["id"], hashlib.sha256(tok.encode()).hexdigest(), plus(days=7), "unlock"))
+    c.commit(); c.close()
+    log_event(u["id"], "isolation unlocked", "warn", g.ip)
+    return jsonify(ok=True, token=tok, nick=u["nick"])
+
+
 if __name__ == "__main__":
-    migrate()
+    init_db()
+    load_lockdown()
+    print("=" * 50)
+    print(" PRISM :: SECURITY CORE ONLINE")
+    print(" шифрование хранилища: Fernet (AES-CBC + HMAC)")
+    print(" режим изоляции:", "ACTIVE" if LOCKDOWN["active"] else "standby")
+    print("=" * 50)
     app.run(host="127.0.0.1", port=5000, debug=False)
